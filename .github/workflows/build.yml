@@ -1852,24 +1852,88 @@ jobs:
           print("Tailwind CDN script removed: OK")
           PY
 
-          echo "=== Font files (.woff2 / .woff / .ttf) ==="
-          WOFF_COUNT=$(find "$ASSETS" \( -name "*.woff2" -o -name "*.woff" -o -name "*.ttf" \) 2>/dev/null | wc -l)
-          echo "Font files found: $WOFF_COUNT"
-          if [ "$WOFF_COUNT" -lt 1 ]; then
-            echo "ERROR: No font files in APK assets — icons will be invisible."
-            echo "Check that _bundled/ or _offline_vendor/ contains font files."
-            echo "Aborting build."
-            exit 1
-          fi
+          echo "=== Font Awesome Usage & Local Font Verification ==="
+          python3 - <<'PYFONTS'
+          from pathlib import Path
+          import re
 
-          echo "=== Font Awesome CSS sanity check ==="
-          FA_CSS=$(find "$ASSETS" -name "*.css" 2>/dev/null | xargs grep -l "font-family.*Font Awesome" 2>/dev/null | head -1 || true)
-          if [ -z "$FA_CSS" ]; then
-            echo "WARNING: No Font Awesome CSS detected in APK assets."
-            echo "Icons may still be visible if CSS is inlined, but check the report."
-          else
-            echo "Font Awesome CSS: $FA_CSS"
-          fi
+          assets = Path("myapp/app/src/main/assets")
+          font_exts = (".woff2", ".woff", ".ttf", ".otf", ".eot")
+          font_files = [
+              p for p in assets.rglob("*")
+              if p.is_file() and p.suffix.lower() in font_exts
+          ]
+          print(f"Font files found: {len(font_files)}")
+          for ff in font_files[:15]:
+              print("  FONT:", ff.relative_to(assets))
+
+          # Detect whether the project actually uses Font Awesome
+          fa_used = False
+          fa_reasons = []
+          fa_html_js_re = re.compile(
+              r'(?:font-awesome|fontawesome|@fortawesome|\bfa-(?:solid|regular|brands|light|thin|duotone|sharp|fw|lg|xl|2xl|xs|sm|2x|3x|4x|5x|spin|pulse|home|user|check|times|xmark|bars|search|gear|cog|star|heart|play|pause|plus|minus|trash|edit|pen|arrow-|chevron-|circle-|square-)[a-z0-9-]*|\b(?:fas|far|fab|fal|fat|fad)\s+fa-[a-z0-9-]+)',
+              re.IGNORECASE,
+          )
+          fa_css_re = re.compile(
+              r'(?:font-family\s*:\s*["\']?Font\s*Awesome|fontawesome|@fortawesome)',
+              re.IGNORECASE,
+          )
+
+          for src in sorted(assets.rglob("*")):
+              if not src.is_file():
+                  continue
+              rel = src.relative_to(assets).as_posix()
+              if rel.startswith("_generated/"):
+                  continue
+              ext = src.suffix.lower()
+              if ext not in (".html", ".htm", ".css", ".js", ".jsx", ".ts", ".tsx"):
+                  continue
+              try:
+                  text = src.read_text(encoding="utf-8", errors="ignore")
+              except Exception:
+                  continue
+
+              if ext == ".css":
+                  if fa_css_re.search(text):
+                      fa_used = True
+                      fa_reasons.append(f"CSS reference in {rel}")
+              else:
+                  # Check external/bundled FA stylesheet links or FA icon classes
+                  if re.search(r'<link[^>]+(?:font-awesome|fontawesome|fortawesome)[^>]*>', text, re.IGNORECASE):
+                      fa_used = True
+                      fa_reasons.append(f"Font Awesome stylesheet link in {rel}")
+                  elif fa_html_js_re.search(text):
+                      fa_used = True
+                      fa_reasons.append(f"Font Awesome icon/class usage in {rel}")
+
+          fa_css_files = []
+          for css_path in sorted(assets.rglob("*.css")):
+              try:
+                  css_txt = css_path.read_text(encoding="utf-8", errors="ignore")
+                  if re.search(r'font-family\s*:\s*["\']?Font\s*Awesome', css_txt, re.IGNORECASE):
+                      fa_css_files.append(css_path)
+              except Exception:
+                  pass
+
+          index_html = (assets / "index.html").read_text(encoding="utf-8", errors="ignore")
+          has_embedded_fa = 'id="was-fontawesome-embedded"' in index_html
+
+          if not fa_used and not fa_css_files and not has_embedded_fa:
+              print("Font Awesome is NOT used in this project; skipping required Font Awesome font check.")
+          else:
+              print("Font Awesome usage detected:")
+              for reason in fa_reasons[:10]:
+                  print("  -", reason)
+              if fa_css_files:
+                  print("Font Awesome CSS:", fa_css_files[0].relative_to(assets))
+              if len(font_files) < 1:
+                  raise SystemExit(
+                      "ERROR: Font Awesome is used in this project, but no local font files "
+                      "(.woff2/.woff/.ttf/.otf/.eot) were found in APK assets. "
+                      "Check that _bundled/ or _offline_vendor/ contains the Font Awesome webfonts."
+                  )
+              print(f"Font Awesome local fonts verified: {len(font_files)} file(s) packaged.")
+          PYFONTS
 
           echo "=== All local asset references in index.html ==="
           grep -oE '(src|href)="[^"]*"' "$ASSETS/index.html" | grep -vE '^(src|href)="https?://' | head -20 || true
