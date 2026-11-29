@@ -583,29 +583,38 @@ app.post('/api/cloud-build-apk', async (req, res) => {
 
 // ============================================================
 // APK BUILD STATUS + GITHUB ACTIONS FAILURE DIAGNOSTICS
-// Returns the failed job/step and extracts useful text from the
-// GitHub Actions log ZIP so the editor can display it in Terminal.
-//
-// [CHANGE] Improved failure diagnostics:
-//   - Extracts failed step name, step number and status
-//   - Builds a structured `failure` object with:
-//       * stage      -> "workflow" | "gradle" | "setup" | "unknown"
-//       * failedStep -> human readable step name
-//       * message    -> short top-level error
-//       * logLines   -> array of relevant log lines
-//       * hints      -> array of possible causes
-//       * fullExcerpt -> raw text excerpt for Terminal fallback
-//   - Falls back gracefully when log download fails
-//   - Never leaks the token; all GitHub calls stay server-side.
+// Returns the failed workflow/job/step and extracts structured
+// error details from GitHub Actions logs (supports both ZIP
+// archives and plain-text redirected responses).
 // ============================================================
-function extractGitHubLogText(zipBuffer) {
-    const buffer = Buffer.isBuffer(zipBuffer) ? zipBuffer : Buffer.from(zipBuffer || []);
+function stripAnsiAndTimestamps(line) {
+    return String(line || '')
+        .replace(/\u001b\[[0-9;]*[a-zA-Z]/g, '')
+        .replace(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s+/, '')
+        .trimEnd();
+}
+
+function extractGitHubLogText(rawData) {
+    if (!rawData) return '';
+    const buffer = Buffer.isBuffer(rawData)
+        ? rawData
+        : (typeof rawData === 'string' ? Buffer.from(rawData, 'utf8') : Buffer.from(rawData));
+    if (!buffer.length) return '';
+
+    // GitHub's /actions/jobs/{id}/logs endpoint redirects to a signed URL that
+    // may return either plain UTF-8 text (single job log) or a ZIP archive.
+    const isZip = buffer.length >= 4 && buffer.readUInt32LE(0) === 0x04034b50;
+    if (!isZip) {
+        return buffer.toString('utf8');
+    }
+
     const texts = [];
     let eocd = -1;
     for (let i = Math.max(0, buffer.length - 65557); i <= buffer.length - 22; i++) {
         if (buffer.readUInt32LE(i) === 0x06054b50) eocd = i;
     }
-    if (eocd < 0) return '';
+    if (eocd < 0) return buffer.toString('utf8');
+
     const entries = buffer.readUInt16LE(eocd + 10);
     let offset = buffer.readUInt32LE(eocd + 16);
     for (let n = 0; n < entries && offset + 46 <= buffer.length; n++) {
@@ -629,95 +638,139 @@ function extractGitHubLogText(zipBuffer) {
             if (content) texts.push(`===== ${name} =====\n${content.toString('utf8')}`);
         } catch (_) {}
     }
-    return texts.join('\n');
+    return texts.length ? texts.join('\n') : buffer.toString('utf8');
 }
 
-function selectUsefulBuildErrors(logText) {
-    const lines = String(logText || '').split(/\r?\n/);
-    const patterns = /(^|\s)(error:|error\b|fatal:|exception|failed|failure|missing:|process completed with exit code|execution failed|could not|cannot find|not found|permission denied|timed out)(\s|:|$)/i;
-    let matches = [];
-    for (let i = 0; i < lines.length; i++) {
-        if (patterns.test(lines[i])) {
-            const from = Math.max(0, i - 2);
-            const to = Math.min(lines.length, i + 4);
-            matches.push(...lines.slice(from, to));
+function inferPossibleBuildCause(errorText, failedSteps = []) {
+    const combined = `${failedSteps.join(' ')}\n${errorText || ''}`;
+    if (!combined.trim()) return '';
+
+    if (/Font Awesome is used in this project, but no local font files|No font files in APK assets/i.test(combined)) {
+        return 'Font Awesome icons were detected in the project, but their local webfont files (.woff2/.ttf) were not bundled into APK assets.';
+    }
+    if (/_generated\/tailwind\.css is missing or empty|Tailwind CDN script still present/i.test(combined)) {
+        return 'Offline Tailwind CSS generation failed or the external Tailwind CDN script remained in index.html.';
+    }
+    if (/root index\.html is empty or missing|Index HTML exists:\s*False|index\.html is missing/i.test(combined)) {
+        return 'The project archive did not contain a valid root index.html entry file.';
+    }
+    if (/Could not resolve all files for configuration|Could not GET|Connection timed out|Read timed out|UnknownHostException/i.test(combined)) {
+        return 'Gradle could not download an Android/Maven dependency due to a network or repository issue.';
+    }
+    if (/Manifest merger failed|Attribute application@|AndroidManifest\.xml/i.test(combined)) {
+        return 'AndroidManifest.xml configuration conflict (often caused by invalid package name, AdMob App ID, or SDK version mismatch).';
+    }
+    if (/AAPT:\s*error:|resource .* not found|Execution failed for task ':app:merge.*Resources'|Execution failed for task ':app:process.*Resources'/i.test(combined)) {
+        return 'Android resource compilation (AAPT) failed — check app icon format, XML resources, or asset filenames.';
+    }
+    if (/Execution failed for task ':app:compile.*JavaWithJavac'|Execution failed for task ':app:compile.*Kotlin'|cannot find symbol|package .* does not exist/i.test(combined)) {
+        return 'Native Android Java/Kotlin compilation failed inside the generated wrapper project.';
+    }
+    if (/Execution failed for task ':app:lintVital|Lint found fatal errors/i.test(combined)) {
+        return 'Android Lint reported a fatal issue during release APK verification.';
+    }
+    if (/Keystore|signingConfig|Failed to read key|jarsigner|apksigner/i.test(combined)) {
+        return 'APK signing failed due to invalid or missing keystore credentials.';
+    }
+    if (/No space left on device|OutOfMemoryError|Java heap space/i.test(combined)) {
+        return 'The GitHub Actions runner ran out of memory or disk space while building the APK.';
+    }
+    if (/R2_ACCOUNT_ID|R2_ACCESS_KEY_ID|R2_SECRET_ACCESS_KEY|r2_zip_url|403 Forbidden|404 Not Found/i.test(combined) && /Download and Prepare R2 Build Input/i.test(combined)) {
+        return 'GitHub Actions could not download the uploaded project ZIP from Cloudflare R2 (expired URL or storage credentials issue).';
+    }
+    if (/process completed with exit code 1/i.test(combined) && failedSteps.length) {
+        return `Step "${failedSteps[0]}" exited with a non-zero status code; inspect the extracted log lines above for the exact failure.`;
+    }
+    return '';
+}
+
+function analyzeGitHubBuildLogs(logText, failedSteps = []) {
+    const rawLines = String(logText || '')
+        .split(/\r?\n/)
+        .map(stripAnsiAndTimestamps)
+        .filter(line => line.trim().length > 0);
+
+    if (!rawLines.length) {
+        return {
+            errorMessage: '',
+            logLines: [],
+            errorDetails: '',
+            possibleCause: inferPossibleBuildCause('', failedSteps)
+        };
+    }
+
+    // Isolate the section around ##[error] or the failed step if present
+    let focusedLines = rawLines;
+    const ghErrorIndices = [];
+    for (let i = 0; i < rawLines.length; i++) {
+        if (/^##\[error\]/i.test(rawLines[i])) {
+            ghErrorIndices.push(i);
         }
     }
-    const unique = [...new Set(matches)].filter(Boolean);
-    return (unique.length ? unique : lines.slice(-80)).slice(-120).join('\n').slice(-18000);
-}
 
-// ------------------------------------------------------------
-// [NEW] Structured failure classifier.
-// Given the raw log text and GitHub job metadata, produce a
-// user-facing failure object that the frontend Terminal can
-// display. Never throws; always returns a usable object.
-// ------------------------------------------------------------
-function classifyBuildFailure(logText, context) {
-    const ctx = context || {};
-    const failedSteps = Array.isArray(ctx.failedSteps) ? ctx.failedSteps : [];
-    const jobName = typeof ctx.jobName === 'string' ? ctx.jobName : '';
+    if (failedSteps.length) {
+        const primaryStep = failedSteps[0].toLowerCase();
+        const stepStart = rawLines.findIndex(l => l.toLowerCase().includes(primaryStep));
+        if (stepStart >= 0) {
+            focusedLines = rawLines.slice(Math.max(0, stepStart - 2));
+        }
+    }
 
-    const raw = String(logText || '');
-    const lines = raw.split(/\r?\n/);
+    const strongErrorPattern = /(^##\[error\]|\bERROR:|\bFATAL:|\bException:|\bFAILURE:|Execution failed for task|AAPT:\s*error:|SyntaxError:|ReferenceError:|TypeError:|SystemExit:|raise SystemExit|Manifest merger failed|Could not resolve|cannot find symbol|No space left on device|OutOfMemoryError|Process completed with exit code [1-9]\d*)/i;
+    const generalErrorPattern = /(^|\s)(error:|error\b|fatal:|exception|failed|failure|missing:|execution failed|could not|cannot find|not found|permission denied|timed out|invalid)(\s|:|$)/i;
 
-    // Focused error lines (up to ~40) for the Terminal.
-    const errorLineRe = /(\berror\b|\bfatal\b|\bexception\b|\bfailed\b|\bfailure\b|cannot find|not found|missing:|permission denied|process completed with exit code|execution failed|timed out|undefined reference|unable to|could not)/i;
-    const focusedLines = [];
-    for (let i = 0; i < lines.length && focusedLines.length < 60; i++) {
-        if (errorLineRe.test(lines[i])) {
-            // Include 1 line of leading context and 2 of trailing context.
-            for (let j = Math.max(0, i - 1); j <= Math.min(lines.length - 1, i + 2); j++) {
-                const line = lines[j].trimEnd();
-                if (line && !focusedLines.includes(line)) focusedLines.push(line);
-                if (focusedLines.length >= 60) break;
+    let primaryErrorMessage = '';
+    for (let i = 0; i < focusedLines.length; i++) {
+        const cleanLine = focusedLines[i].replace(/^##\[error\]\s*/i, '').trim();
+        if (strongErrorPattern.test(focusedLines[i]) && !/^Process completed with exit code/i.test(cleanLine)) {
+            primaryErrorMessage = cleanLine;
+            break;
+        }
+    }
+    if (!primaryErrorMessage && ghErrorIndices.length) {
+        primaryErrorMessage = rawLines[ghErrorIndices[0]].replace(/^##\[error\]\s*/i, '').trim();
+    }
+
+    const selectedIndices = new Set();
+    for (let i = 0; i < focusedLines.length; i++) {
+        if (strongErrorPattern.test(focusedLines[i]) || generalErrorPattern.test(focusedLines[i])) {
+            const from = Math.max(0, i - 3);
+            const to = Math.min(focusedLines.length - 1, i + 5);
+            for (let j = from; j <= to; j++) {
+                selectedIndices.add(j);
             }
         }
     }
 
-    // Very short one-line message for the status card.
-    const firstMeaningful = focusedLines.find(l => l.trim().length > 8) ||
-        lines.slice().reverse().find(l => l.trim().length > 8) ||
-        '';
-
-    // Classify the stage based on step names + log text.
-    const stageText = [jobName, ...failedSteps].join(' ').toLowerCase();
-    let stage = 'unknown';
-    if (/gradle|assemble|apk|compile|java|kotlin|android|manifest/.test(stageText) ||
-        /gradle|assemble|compileDebug|execution failed for task/i.test(raw)) {
-        stage = 'gradle';
-    } else if (/setup|checkout|install|pip|npm|download/.test(stageText)) {
-        stage = 'setup';
-    } else if (/tailwind|bundling|inject|verify/.test(stageText)) {
-        stage = 'offline-assets';
-    } else if (/workflow|job/.test(stageText)) {
-        stage = 'workflow';
+    let extractedLines = [];
+    if (selectedIndices.size > 0) {
+        const sortedIdx = Array.from(selectedIndices).sort((a, b) => a - b);
+        extractedLines = sortedIdx.map(idx => focusedLines[idx].replace(/^##\[error\]\s*/i, '[ERROR] '));
+    } else {
+        extractedLines = focusedLines.slice(-60).map(l => l.replace(/^##\[error\]\s*/i, '[ERROR] '));
     }
 
-    // Best-effort hints based on detected patterns.
-    const hints = [];
-    const test = (re, hint) => { if (re.test(raw)) hints.push(hint); };
-    test(/Cannot find module|MODULE_NOT_FOUND/, 'A Node.js dependency is missing. Run npm install or check package.json.');
-    test(/ENOENT: no such file or directory/i, 'A required file was not found. Verify your project ZIP contains all referenced files.');
-    test(/SyntaxError/, 'A source file contains invalid JavaScript syntax.');
-    test(/Execution failed for task .*compileDebug|compileDebugJavaWithJavac/i, 'The Android Java compile step failed. Check MainActivity.java generation and package name.');
-    test(/Invalid package name/i, 'The package name is invalid. Use a format like com.example.app.');
-    test(/index\.html.*missing|root index\.html is missing/i, 'The project is missing a root index.html. Ensure the ZIP has one at the top level or inside a single folder.');
-    test(/Tailwind.*missing|_generated\/tailwind\.css is missing/i, 'Tailwind CSS compilation produced no output. Check for syntax errors in the HTML/JS files.');
-    test(/401|403 Forbidden|Bad credentials/i, 'GitHub authentication failed. Check GITHUB_TOKEN permissions.');
-    test(/manifest.*attribute|android:icon/i, 'AndroidManifest.xml generation failed. Check the app icon and launcher configuration.');
-    test(/Missing local project reference|local file reference\(s\) are missing/i, 'The project references files that were not included in the ZIP (CSS, JS or assets).');
+    // Deduplicate consecutive identical lines while preserving order
+    const dedupedLines = [];
+    for (const line of extractedLines) {
+        if (dedupedLines[dedupedLines.length - 1] !== line) {
+            dedupedLines.push(line);
+        }
+    }
+
+    const finalLines = dedupedLines.slice(-80);
+    if (!primaryErrorMessage && finalLines.length) {
+        primaryErrorMessage = finalLines.find(l => /error|failed|exception|fatal/i.test(l)) || finalLines[finalLines.length - 1];
+    }
+
+    const errorDetails = finalLines.join('\n').slice(-18000);
+    const possibleCause = inferPossibleBuildCause(`${primaryErrorMessage}\n${errorDetails}`, failedSteps);
 
     return {
-        stage,
-        jobName: jobName || null,
-        failedStep: failedSteps[0] || null,
-        failedSteps: failedSteps.slice(0, 10),
-        message: firstMeaningful ? firstMeaningful.slice(0, 500) : 'GitHub Actions reported a failure but no error text was captured.',
-        logLines: focusedLines.slice(0, 40),
-        hints: hints.slice(0, 6),
-        logAvailable: raw.trim().length > 0,
-        excerpt: selectUsefulBuildErrors(raw)
+        errorMessage: primaryErrorMessage,
+        logLines: finalLines,
+        errorDetails,
+        possibleCause
     };
 }
 
@@ -733,96 +786,177 @@ app.get('/api/build-status/:buildId', async (req, res) => {
 
         const tag = `apk-${buildId}`;
         try {
-            const releaseResponse = await github.get(`${API}/releases/tags/${tag}`);
-            const apk = releaseResponse.data.assets.find(asset => asset.name.endsWith('.apk'));
+            const releaseResponse = await github.get(`${API}/releases/tags/${tag}`, { timeout: 15000 });
+            const apk = (releaseResponse.data.assets || []).find(asset => asset.name.endsWith('.apk'));
             if (apk) {
-                return res.json({ success: true, status: 'completed', downloadUrl: apk.browser_download_url, fileName: apk.name });
+                return res.json({
+                    success: true,
+                    status: 'completed',
+                    downloadUrl: apk.browser_download_url,
+                    fileName: apk.name
+                });
             }
         } catch (error) {
             if (error.response?.status !== 404) throw error;
         }
 
-        const runsResponse = await github.get(`${API}/actions/runs`, { params: { per_page: 100 } });
-        const run = runsResponse.data.workflow_runs.find(item =>
+        const runsResponse = await github.get(`${API}/actions/runs`, {
+            params: { per_page: 100 },
+            timeout: 15000
+        });
+        const runs = runsResponse.data?.workflow_runs || [];
+        const run = runs.find(item =>
             item.display_title === `Build APK ${buildId}` ||
-            item.name === 'Build APK' && String(item.display_title || '').includes(buildId)
+            (item.name === 'Build APK' && String(item.display_title || '').includes(buildId)) ||
+            String(item.display_title || '').includes(buildId)
         );
-        if (!run) return res.json({ success: true, status: 'queued', message: 'Your APK build is being prepared.' });
-
-        if (run.status !== 'completed') {
-            return res.json({ success: true, status: 'building', message: 'Your APK is being generated.', runUrl: run.html_url });
+        if (!run) {
+            return res.json({
+                success: true,
+                status: 'queued',
+                message: 'Your APK build is being prepared.'
+            });
         }
+
+        // Report active step progress when building
+        if (run.status !== 'completed') {
+            let currentStep = '';
+            try {
+                const jobsResp = await github.get(`${API}/actions/runs/${run.id}/jobs`, {
+                    params: { per_page: 50 },
+                    timeout: 12000
+                });
+                const activeJob = (jobsResp.data?.jobs || []).find(j => j.status === 'in_progress') || (jobsResp.data?.jobs || [])[0];
+                const runningStep = activeJob && (activeJob.steps || []).find(s => s.status === 'in_progress');
+                if (runningStep && runningStep.name) {
+                    currentStep = `${activeJob.name ? activeJob.name + ' → ' : ''}${runningStep.name}`;
+                }
+            } catch (_) {}
+
+            return res.json({
+                success: true,
+                status: run.status === 'queued' ? 'queued' : 'building',
+                message: run.status === 'queued' ? 'Your APK build is queued in GitHub Actions.' : 'Your APK is being generated.',
+                currentStep,
+                workflowName: run.name || 'Build Real APK',
+                runUrl: run.html_url
+            });
+        }
+
         if (run.conclusion === 'success') {
             // Release creation can lag a few seconds after the workflow completes.
-            return res.json({ success: true, status: 'building', message: 'Build succeeded; APK release is being published.', runUrl: run.html_url });
+            return res.json({
+                success: true,
+                status: 'building',
+                message: 'Build succeeded; APK release is being published.',
+                currentStep: 'Publishing APK Release...',
+                workflowName: run.name || 'Build Real APK',
+                runUrl: run.html_url
+            });
         }
 
-        // ------------------------------------------------------------
-        // Failure path: collect structured diagnostics for the client.
-        // ------------------------------------------------------------
+        const workflowName = run.name || 'Build Real APK';
+        const conclusion = run.conclusion || 'failure';
         let jobName = '';
         let failedSteps = [];
-        let rawLogText = '';
-        let logFetchError = null;
+        let errorMessage = '';
+        let logLines = [];
+        let errorDetails = '';
+        let possibleCause = '';
+        let logsAvailable = false;
 
         try {
-            const jobsResponse = await github.get(`${API}/actions/runs/${run.id}/jobs`, { params: { per_page: 100 } });
-            const failedJobs = (jobsResponse.data.jobs || []).filter(job => job.conclusion === 'failure');
-            if (failedJobs.length) {
-                jobName = failedJobs[0].name || '';
-                failedSteps = (failedJobs[0].steps || [])
-                    .filter(step => step.conclusion === 'failure')
+            const jobsResponse = await github.get(`${API}/actions/runs/${run.id}/jobs`, {
+                params: { per_page: 100 },
+                timeout: 15000
+            });
+            const jobs = jobsResponse.data?.jobs || [];
+            const failedJobs = jobs.filter(job =>
+                job.conclusion === 'failure' ||
+                job.conclusion === 'cancelled' ||
+                job.conclusion === 'timed_out'
+            );
+            const targetJob = failedJobs[0] || jobs[0];
+
+            if (targetJob) {
+                jobName = targetJob.name || '';
+                failedSteps = (targetJob.steps || [])
+                    .filter(step =>
+                        step.conclusion === 'failure' ||
+                        step.conclusion === 'cancelled' ||
+                        step.conclusion === 'timed_out'
+                    )
                     .map(step => step.name || 'Unnamed step');
 
-                // GitHub returns the job log as a ZIP archive. Download and
-                // parse it server-side; never expose the private token to client.
                 try {
-                    const logResponse = await github.get(`${API}/actions/jobs/${failedJobs[0].id}/logs`, {
+                    const logResponse = await github.get(`${API}/actions/jobs/${targetJob.id}/logs`, {
                         responseType: 'arraybuffer',
                         maxContentLength: 20 * 1024 * 1024,
                         maxBodyLength: 20 * 1024 * 1024,
-                        timeout: 60000
+                        timeout: 45000
                     });
-                    rawLogText = extractGitHubLogText(Buffer.from(logResponse.data));
+                    const allLogs = extractGitHubLogText(logResponse.data);
+                    const parsed = analyzeGitHubBuildLogs(allLogs, failedSteps);
+                    errorMessage = parsed.errorMessage;
+                    logLines = parsed.logLines;
+                    errorDetails = parsed.errorDetails;
+                    possibleCause = parsed.possibleCause;
+                    logsAvailable = Boolean(errorDetails || logLines.length);
                 } catch (logError) {
-                    logFetchError = `GitHub log download unavailable: ${logError.response?.status || logError.message}`;
+                    const statusHint = logError.response?.status ? `HTTP ${logError.response.status}` : (logError.code || logError.message);
+                    errorMessage = `GitHub job logs unavailable (${statusHint}).`;
+                    errorDetails = errorMessage;
+                    possibleCause = inferPossibleBuildCause('', failedSteps);
                 }
+            } else {
+                errorMessage = `Workflow ended with conclusion "${conclusion}", but no job records were returned by GitHub.`;
+                errorDetails = errorMessage;
             }
         } catch (jobsError) {
-            logFetchError = `Could not retrieve failed job details: ${jobsError.response?.status || jobsError.message}`;
+            const statusHint = jobsError.response?.status ? `HTTP ${jobsError.response.status}` : (jobsError.code || jobsError.message);
+            errorMessage = `Could not retrieve failed GitHub Actions job details (${statusHint}).`;
+            errorDetails = errorMessage;
         }
 
-        const failure = classifyBuildFailure(rawLogText, { jobName, failedSteps });
-
-        if (logFetchError) {
-            failure.logFetchError = logFetchError;
-            if (!failure.message || failure.message === 'GitHub Actions reported a failure but no error text was captured.') {
-                failure.message = logFetchError;
-            }
-        }
-
-        if (!failure.logAvailable && !failure.hints.length) {
-            failure.hints.push('Open the GitHub run URL for full logs. The build failed before producing readable error text.');
+        if (!errorMessage) {
+            errorMessage = conclusion === 'cancelled'
+                ? 'The GitHub Actions workflow was cancelled before completion.'
+                : conclusion === 'timed_out'
+                    ? 'The GitHub Actions build exceeded the maximum allowed execution time.'
+                    : 'GitHub Actions reported a failed workflow, but no specific error line was found in the logs.';
         }
 
         return res.json({
             success: true,
             status: 'failed',
-            message: 'APK build failed.',
-            runUrl: run.html_url,
+            conclusion,
+            message: `APK build failed (${conclusion}).`,
+            workflowName,
             jobName,
+            failedStep: failedSteps[0] || '',
             failedSteps,
-            // Structured fields for the Terminal UI.
-            failure,
-            // Backwards-compatible flat fields (existing frontend keys).
-            errorDetails: failure.excerpt || failure.message,
-            hints: failure.hints,
-            stage: failure.stage,
-            failedStep: failure.failedStep
+            errorMessage,
+            logLines,
+            errorDetails: errorDetails || errorMessage,
+            possibleCause,
+            logsAvailable,
+            runUrl: run.html_url
         });
     } catch (error) {
+        const status = error.response?.status;
         console.error('BUILD STATUS ERROR:', error.response?.data || error.message);
-        return res.status(500).json({ success: false, error: error.message });
+        if (status === 401 || status === 403) {
+            return res.status(502).json({
+                success: false,
+                error: 'GitHub API authentication or rate-limit error while checking build status.'
+            });
+        }
+        return res.status(500).json({
+            success: false,
+            error: error.code === 'ECONNABORTED'
+                ? 'Timed out while contacting GitHub Actions API.'
+                : (error.message || 'Unexpected error checking build status.')
+        });
     }
 });
 
