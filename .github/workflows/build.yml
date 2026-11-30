@@ -3357,9 +3357,15 @@ jobs:
               env.write("AAB_STORE_TYPE=" + store_type + "\n")
           gradle = Path("myapp/app/build.gradle")
           content = gradle.read_text(encoding="utf-8")
-          signing_block = "\n    signingConfigs {\n        release {\n            storeFile file('../release-key.jks')\n            storeType System.getenv('AAB_STORE_TYPE')\n            storePassword System.getenv('AAB_STORE_PASSWORD')\n            keyAlias System.getenv('AAB_KEY_ALIAS')\n            keyPassword System.getenv('AAB_KEY_PASSWORD')\n        }\n    }\n"
-          content = content.replace("android {", "android {\n" + signing_block, 1)
-          content = content.rsplit("\n}", 1)[0] + "\n\n    buildTypes {\n        release { signingConfig signingConfigs.release }\n    }\n}\n"
+          signing_and_build_types = "\n    signingConfigs {\n        release {\n            storeFile file('../release-key.jks')\n            storeType System.getenv('AAB_STORE_TYPE')\n            storePassword System.getenv('AAB_STORE_PASSWORD')\n            keyAlias System.getenv('AAB_KEY_ALIAS')\n            keyPassword System.getenv('AAB_KEY_PASSWORD')\n        }\n    }\n\n    buildTypes {\n        release { signingConfig signingConfigs.release }\n    }\n"
+          android_start = content.find("android {")
+          if android_start < 0:
+              raise SystemExit("ERROR: Could not find android { block in app/build.gradle.")
+          android_close_match = re.search(r"(?m)^}\s*$", content[android_start:])
+          if not android_close_match:
+              raise SystemExit("ERROR: Could not find closing brace for android block in app/build.gradle.")
+          android_close = android_start + android_close_match.start()
+          content = content[:android_close] + signing_and_build_types + content[android_close:]
           gradle.write_text(content, encoding="utf-8")
           print("Temporary encrypted signing package decrypted for this build.")
           PY
