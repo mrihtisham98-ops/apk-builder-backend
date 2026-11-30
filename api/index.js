@@ -318,6 +318,7 @@ app.post('/api/r2-upload-complete', async (req, res) => {
             const signingRecord = JSON.stringify({
                 keystoreBase64: keyBuffer.toString('base64'),
                 keystoreName: String(aabSigning.keystoreName || 'release-key.jks').replace(/[^a-zA-Z0-9._-]/g, '_'),
+                keystoreType: String(aabSigning.keystoreType || (/\.(p12|pfx)$/i.test(aabSigning.keystoreName || '') ? 'PKCS12' : 'JKS')).toUpperCase(),
                 storePassword: String(aabSigning.storePassword),
                 keyAlias: String(aabSigning.keyAlias),
                 keyPassword: String(aabSigning.keyPassword)
