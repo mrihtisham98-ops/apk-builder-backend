@@ -197,7 +197,7 @@ jobs:
           java-version: '17'
 
       - name: Install Python Image Support
-        run: pip install Pillow
+        run: pip install Pillow cryptography
 
       - name: Set up Gradle Cache
         uses: gradle/actions/setup-gradle@v4
@@ -2949,6 +2949,317 @@ jobs:
       # ============================================================
       # AndroidX (ADDED) — Jetifier + AndroidX support
       # ============================================================
+      # ============================================================
+      # OFFLINE PROTECTED BINARY ASSETS
+      # Runs after all HTML/CSS/offline/AdMob asset processing.
+      # Every WebView asset is AES-256-GCM encrypted and stored under
+      # a SHA-256-derived filename. Original readable files are removed.
+      # The native WebViewAssetLoader handler decrypts resources in memory.
+      # ============================================================
+      - name: Encrypt APK assets into protected binary format
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import hashlib
+          import os
+          import re
+          import shutil
+          from pathlib import Path
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+          assets = Path("myapp/app/src/main/assets").resolve()
+          java_root = Path("myapp/app/src/main/java")
+          if not assets.is_dir() or not (assets / "index.html").is_file():
+              raise SystemExit("ERROR: APK assets or index.html are missing before encryption.")
+
+          main_activity = next(java_root.rglob("MainActivity.java"), None)
+          if main_activity is None:
+              raise SystemExit("ERROR: MainActivity.java was not generated.")
+
+          source = main_activity.read_text(encoding="utf-8")
+          package_match = re.search(r"^\s*package\s+([A-Za-z0-9_.]+)\s*;", source, re.M)
+          if not package_match:
+              raise SystemExit("ERROR: Could not determine the Android package name.")
+          package_name = package_match.group(1)
+
+          old_handler = '.addPathHandler("/assets/", new WebViewAssetLoader.AssetsPathHandler(this))'
+          new_handler = '.addPathHandler("/assets/", new EncryptedAssetsPathHandler(this))'
+          if old_handler in source:
+              source = source.replace(old_handler, new_handler, 1)
+          elif new_handler not in source:
+              raise SystemExit("ERROR: Could not find the WebViewAssetLoader assets handler to replace.")
+
+          if "WebView.setWebContentsDebuggingEnabled(false);" not in source:
+              source = source.replace(
+                  "webView = new WebView(this);",
+                  "WebView.setWebContentsDebuggingEnabled(false);\n                  webView = new WebView(this);",
+                  1
+              )
+          main_activity.write_text(source, encoding="utf-8")
+
+          protected_dir = assets / "p"
+          if protected_dir.exists():
+              shutil.rmtree(protected_dir)
+          protected_dir.mkdir(parents=True, exist_ok=True)
+
+          source_files = sorted(
+              path for path in assets.rglob("*")
+              if path.is_file() and protected_dir not in path.parents
+          )
+          if not source_files:
+              raise SystemExit("ERROR: No APK assets were found to encrypt.")
+
+          key = AESGCM.generate_key(bit_length=256)
+          aes = AESGCM(key)
+          mask = os.urandom(32)
+          masked_key = bytes(a ^ b for a, b in zip(key, mask))
+
+          def java_byte_array(values):
+              return "new byte[] { " + ", ".join(
+                  "(byte) 0x%02x" % value for value in values
+              ) + " }"
+
+          handler_code = r"""package PACKAGE_NAME;
+
+          import android.content.Context;
+          import android.net.Uri;
+          import android.util.Log;
+          import android.webkit.WebResourceResponse;
+          import androidx.webkit.WebViewAssetLoader;
+
+          import java.io.ByteArrayInputStream;
+          import java.io.ByteArrayOutputStream;
+          import java.io.FileNotFoundException;
+          import java.io.InputStream;
+          import java.nio.charset.StandardCharsets;
+          import java.security.MessageDigest;
+          import java.util.HashMap;
+          import java.util.Locale;
+          import java.util.Map;
+
+          import javax.crypto.Cipher;
+          import javax.crypto.spec.GCMParameterSpec;
+          import javax.crypto.spec.SecretKeySpec;
+
+          public final class EncryptedAssetsPathHandler implements WebViewAssetLoader.PathHandler {
+              private static final String TAG = "ProtectedAssets";
+              private static final int NONCE_SIZE = 12;
+              private static final int TAG_BITS = 128;
+              private static final int MAX_ASSET_BYTES = 134217728;
+              private final Context context;
+
+              private static final byte[] KEY_MASKED = MASKED_ARRAY;
+              private static final byte[] KEY_MASK = MASK_ARRAY;
+
+              public EncryptedAssetsPathHandler(Context context) {
+                  this.context = context.getApplicationContext();
+              }
+
+              private static byte[] getBuildKey() {
+                  byte[] key = KEY_MASKED.clone();
+                  for (int i = 0; i < key.length; i++) {
+                      key[i] = (byte) (key[i] ^ KEY_MASK[i]);
+                  }
+                  return key;
+              }
+
+              @Override
+              public WebResourceResponse handle(String requestedPath) {
+                  try {
+                      String path = Uri.decode(requestedPath == null ? "" : requestedPath);
+                      path = path.replace('\\', '/');
+                      while (path.startsWith("/")) {
+                          path = path.substring(1);
+                      }
+
+                      if (path.length() == 0 || path.startsWith("../") ||
+                              path.equals("..") || path.contains("/../") ||
+                              path.contains("/./")) {
+                          return errorResponse(400, "Invalid asset path");
+                      }
+
+                      String[] segments = path.split("/");
+                      for (String segment : segments) {
+                          if (segment.length() == 0 || segment.equals(".") || segment.equals("..")) {
+                              return errorResponse(400, "Invalid asset path");
+                          }
+                      }
+
+                      String hashedName = sha256(path);
+                      String encryptedAssetPath = "p/" + hashedName + ".bin";
+
+                      byte[] encrypted;
+                      try (InputStream input = context.getAssets().open(encryptedAssetPath)) {
+                          encrypted = readAll(input);
+                      } catch (FileNotFoundException missing) {
+                          return errorResponse(404, "Protected asset not found");
+                      }
+
+                      if (encrypted.length <= NONCE_SIZE + 16) {
+                          return errorResponse(500, "Protected asset is incomplete");
+                      }
+
+                      byte[] nonce = new byte[NONCE_SIZE];
+                      System.arraycopy(encrypted, 0, nonce, 0, NONCE_SIZE);
+
+                      Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+                      cipher.init(
+                          Cipher.DECRYPT_MODE,
+                          new SecretKeySpec(getBuildKey(), "AES"),
+                          new GCMParameterSpec(TAG_BITS, nonce)
+                      );
+
+                      byte[] clear = cipher.doFinal(
+                          encrypted,
+                          NONCE_SIZE,
+                          encrypted.length - NONCE_SIZE
+                      );
+
+                      String mime = mimeType(path);
+                      String encoding = isTextMime(mime) ? "UTF-8" : null;
+                      Map<String, String> headers = new HashMap<>();
+                      headers.put("Cache-Control", "no-store");
+                      headers.put("X-Content-Type-Options", "nosniff");
+
+                      return new WebResourceResponse(
+                          mime, encoding, 200, "OK", headers,
+                          new ByteArrayInputStream(clear)
+                      );
+                  } catch (Exception exception) {
+                      Log.e(TAG, "Unable to decrypt requested APK asset", exception);
+                      return errorResponse(500, "Protected asset could not be decrypted");
+                  }
+              }
+
+              private byte[] readAll(InputStream input) throws Exception {
+                  ByteArrayOutputStream output = new ByteArrayOutputStream();
+                  byte[] buffer = new byte[8192];
+                  int total = 0;
+                  int count;
+                  while ((count = input.read(buffer)) != -1) {
+                      total += count;
+                      if (total > MAX_ASSET_BYTES) {
+                          throw new IllegalStateException("Asset exceeds protected loader size limit");
+                      }
+                      output.write(buffer, 0, count);
+                  }
+                  return output.toByteArray();
+              }
+
+              private String sha256(String value) throws Exception {
+                  byte[] digest = MessageDigest.getInstance("SHA-256")
+                      .digest(value.getBytes(StandardCharsets.UTF_8));
+                  StringBuilder result = new StringBuilder();
+                  for (byte item : digest) {
+                      result.append(String.format(Locale.US, "%02x", item & 0xff));
+                  }
+                  return result.toString();
+              }
+
+              private String mimeType(String path) {
+                  String lower = path.toLowerCase(Locale.US);
+                  if (lower.endsWith(".html") || lower.endsWith(".htm")) return "text/html";
+                  if (lower.endsWith(".css")) return "text/css";
+                  if (lower.endsWith(".js") || lower.endsWith(".mjs")) return "application/javascript";
+                  if (lower.endsWith(".json") || lower.endsWith(".map")) return "application/json";
+                  if (lower.endsWith(".svg")) return "image/svg+xml";
+                  if (lower.endsWith(".xml")) return "application/xml";
+                  if (lower.endsWith(".txt")) return "text/plain";
+                  if (lower.endsWith(".png")) return "image/png";
+                  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+                  if (lower.endsWith(".gif")) return "image/gif";
+                  if (lower.endsWith(".webp")) return "image/webp";
+                  if (lower.endsWith(".ico")) return "image/x-icon";
+                  if (lower.endsWith(".woff2")) return "font/woff2";
+                  if (lower.endsWith(".woff")) return "font/woff";
+                  if (lower.endsWith(".ttf")) return "font/ttf";
+                  if (lower.endsWith(".otf")) return "font/otf";
+                  if (lower.endsWith(".wasm")) return "application/wasm";
+                  if (lower.endsWith(".mp4")) return "video/mp4";
+                  if (lower.endsWith(".mp3")) return "audio/mpeg";
+                  if (lower.endsWith(".pdf")) return "application/pdf";
+                  return "application/octet-stream";
+              }
+
+              private boolean isTextMime(String mime) {
+                  return mime.startsWith("text/") ||
+                      mime.equals("application/javascript") ||
+                      mime.equals("application/json") ||
+                      mime.equals("application/xml") ||
+                      mime.equals("image/svg+xml");
+              }
+
+              private WebResourceResponse errorResponse(int status, String message) {
+                  Map<String, String> headers = new HashMap<>();
+                  headers.put("Cache-Control", "no-store");
+                  return new WebResourceResponse(
+                      "text/plain", "UTF-8", status,
+                      status == 404 ? "Not Found" : "Protected Asset Error",
+                      headers,
+                      new ByteArrayInputStream(message.getBytes(StandardCharsets.UTF_8))
+                  );
+              }
+          }
+          """
+          handler_code = handler_code.replace("PACKAGE_NAME", package_name)
+          handler_code = handler_code.replace("MASKED_ARRAY", java_byte_array(masked_key))
+          handler_code = handler_code.replace("MASK_ARRAY", java_byte_array(mask))
+
+          package_dir = java_root / Path(*package_name.split("."))
+          package_dir.mkdir(parents=True, exist_ok=True)
+          (package_dir / "EncryptedAssetsPathHandler.java").write_text(
+              handler_code, encoding="utf-8"
+          )
+
+          encrypted_count = 0
+          total_plain_bytes = 0
+          for source_file in source_files:
+              relative = source_file.relative_to(assets).as_posix()
+              plain = source_file.read_bytes()
+              nonce = os.urandom(12)
+              encrypted_bytes = nonce + aes.encrypt(nonce, plain, None)
+              asset_id = hashlib.sha256(relative.encode("utf-8")).hexdigest()
+              (protected_dir / (asset_id + ".bin")).write_bytes(encrypted_bytes)
+              total_plain_bytes += len(plain)
+              encrypted_count += 1
+
+          for source_file in source_files:
+              source_file.unlink()
+
+          for directory in sorted(
+              (item for item in assets.rglob("*") if item.is_dir() and item != protected_dir),
+              key=lambda item: len(item.parts),
+              reverse=True
+          ):
+              try:
+                  directory.rmdir()
+              except OSError:
+                  pass
+
+          remaining = [
+              item.relative_to(assets).as_posix()
+              for item in assets.rglob("*")
+              if item.is_file() and item.suffix.lower() != ".bin"
+          ]
+          if remaining:
+              raise SystemExit(
+                  "ERROR: Plaintext APK assets remain after encryption: " +
+                  ", ".join(remaining[:20])
+              )
+
+          if len(list(protected_dir.glob("*.bin"))) != encrypted_count:
+              raise SystemExit("ERROR: Protected binary asset verification failed.")
+
+          print("PROTECTED APK ASSET ENCRYPTION PASSED")
+          print("Encrypted asset count:", encrypted_count)
+          print("Original plaintext bytes:", total_plain_bytes)
+          print("Stored encrypted files under: assets/p/*.bin")
+          print("Native loader: EncryptedAssetsPathHandler.java")
+          print("Original readable asset files removed from APK assets.")
+          PY
+
       - name: Enable AndroidX
         run: |
           cat > myapp/gradle.properties <<'EOF'
