@@ -406,11 +406,18 @@ jobs:
           manifest = ET.Element("manifest")
           manifest.set("package", package_name)
 
-          permission = ET.SubElement(manifest, "uses-permission")
-          permission.set(
-              f"{{{android_ns}}}name",
-              "android.permission.INTERNET"
-          )
+          # Native permissions are included automatically; Android still
+          # obtains user consent at runtime for protected features.
+          for permission_name in (
+              "android.permission.INTERNET",
+              "android.permission.CAMERA",
+              "android.permission.RECORD_AUDIO",
+              "android.permission.ACCESS_COARSE_LOCATION",
+              "android.permission.ACCESS_FINE_LOCATION",
+              "android.permission.POST_NOTIFICATIONS",
+          ):
+              permission = ET.SubElement(manifest, "uses-permission")
+              permission.set(f"{{{android_ns}}}name", permission_name)
 
           application = ET.SubElement(manifest, "application")
           application.set(f"{{{android_ns}}}label", app_name)
@@ -674,139 +681,140 @@ jobs:
 
               print("LAUNCHER ICON VERIFICATION PASSED.")
 
-          # Create MainActivity with Android WebView file picker support.
-          # FIX 1: WebViewAssetLoader is used so woff2 fonts load correctly
-          # and Font Awesome icons render properly. file:// URLs block
-          # cross-origin font loading on Android 7+ which causes invisible
-          # but clickable icons.
+          # Native WebView bridge: runtime permissions, file picker, notifications,
+          # HTTP downloads and Blob/data-URL downloads (for example PKCS12 keys).
           java_code = f'''package {package_name};
-
-          import android.app.Activity;
-          import android.os.Bundle;
-          import android.content.Intent;
+          import android.app.*;
+          import android.os.*;
+          import android.content.*;
+          import android.content.pm.PackageManager;
           import android.net.Uri;
-          import android.webkit.WebView;
-          import android.webkit.WebViewClient;
-          import android.webkit.WebChromeClient;
-          import android.webkit.WebSettings;
-          import android.webkit.ValueCallback;
-          import android.webkit.WebResourceRequest;
-          import android.webkit.WebResourceResponse;
-          import android.content.ActivityNotFoundException;
-
+          import android.provider.OpenableColumns;
+          import android.webkit.*;
+          import android.view.*;
+          import android.widget.Toast;
+          import android.util.Base64;
+          import java.io.*;
+          import java.util.*;
           import androidx.webkit.WebViewAssetLoader;
 
           public class MainActivity extends Activity {{
-              private WebView webView;
-              private ValueCallback<Uri[]> filePathCallback;
-              private static final int FILE_CHOOSER_REQUEST_CODE = 1001;
+            private WebView webView;
+            private ValueCallback<Uri[]> filePathCallback;
+            private static final int PICK_FILE=1001, SAVE_FILE=1002, WEB_PERMISSION=1003, NOTIFY_PERMISSION=1004;
+            private PermissionRequest pendingRequest;
+            private String[] pendingResources;
+            private byte[] saveBytes;
+            private String saveName="download.bin", saveMime="application/octet-stream";
+            private GeolocationPermissions.Callback geoCallback;
+            private String geoOrigin;
 
-              @Override
-              protected void onCreate(Bundle savedInstanceState) {{
-                  super.onCreate(savedInstanceState);
+            @Override public void onCreate(Bundle state) {{
+              super.onCreate(state);
+              webView=new WebView(this);
+              WebSettings ws=webView.getSettings();
+              ws.setJavaScriptEnabled(true); ws.setDomStorageEnabled(true);
+              ws.setAllowFileAccess(true); ws.setAllowContentAccess(true); ws.setGeolocationEnabled(true);
+              WebViewAssetLoader loader=new WebViewAssetLoader.Builder()
+                .addPathHandler("/assets/",new WebViewAssetLoader.AssetsPathHandler(this)).build();
+              webView.setWebViewClient(new WebViewClient() {{
+                @Override public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {{ return loader.shouldInterceptRequest(r.getUrl()); }}
+                @Override public void onPageFinished(WebView v,String url) {{
+                  super.onPageFinished(v,url);
+                  v.evaluateJavascript("(function(){{if(window.__wasSaveHook)return;window.__wasSaveHook=1;document.addEventListener('click',function(e){{var a=e.target.closest&&e.target.closest('a[download]');if(!a)return;var u=a.href||'';if(!u.startsWith('blob:')&&!u.startsWith('data:'))return;e.preventDefault();fetch(u).then(r=>r.blob()).then(b=>{{var f=new FileReader();f.onload=()=>AndroidFile.saveBase64File(String(f.result).split(',')[1],a.download||'download.bin',b.type||'application/octet-stream');f.readAsDataURL(b)}}).catch(x=>console.error(x))}},true)}})();",null);
+                }}
+              }});
+              webView.addJavascriptInterface(new FileBridge(),"AndroidFile");
+              webView.setWebChromeClient(new WebChromeClient() {{
+                @Override public boolean onConsoleMessage(ConsoleMessage m) {{ android.util.Log.e("WASWebView",m.message()+" "+m.sourceId()+":"+m.lineNumber()); return true; }}
+                @Override public void onPermissionRequest(PermissionRequest r) {{ runOnUiThread(()->handlePermission(r)); }}
+                @Override public void onPermissionRequestCanceled(PermissionRequest r) {{ if(pendingRequest==r){{pendingRequest=null;pendingResources=null;}} }}
+                @Override public void onGeolocationPermissionsShowPrompt(String origin,GeolocationPermissions.Callback cb) {{
+                  geoCallback=cb; geoOrigin=origin;
+                  if(Build.VERSION.SDK_INT<23 || checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION)==PackageManager.PERMISSION_GRANTED || checkSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION)==PackageManager.PERMISSION_GRANTED) {{ cb.invoke(origin,true,false); geoCallback=null; }}
+                  else requestPermissions(new String[]{{android.Manifest.permission.ACCESS_FINE_LOCATION,android.Manifest.permission.ACCESS_COARSE_LOCATION}},WEB_PERMISSION);
+                }}
+                @Override public boolean onShowFileChooser(WebView v,ValueCallback<Uri[]> cb,FileChooserParams params) {{
+                  if(filePathCallback!=null)filePathCallback.onReceiveValue(null); filePathCallback=cb;
+                  try{{startActivityForResult(params.createIntent(),PICK_FILE);return true;}}catch(Exception e){{filePathCallback=null;return false;}}
+                }}
+              }});
+              webView.setDownloadListener((url,ua,disposition,mime,size)->{{
+                try{{ if(url!=null&&(url.startsWith("https://")||url.startsWith("http://"))){{
+                  DownloadManager.Request req=new DownloadManager.Request(Uri.parse(url));
+                  req.setTitle(URLUtil.guessFileName(url,disposition,mime)); req.setMimeType(mime);
+                  req.addRequestHeader("User-Agent",ua); req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+                  req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS,URLUtil.guessFileName(url,disposition,mime));
+                  ((DownloadManager)getSystemService(DOWNLOAD_SERVICE)).enqueue(req);
+                  Toast.makeText(this,"Download started. Check Downloads.",Toast.LENGTH_SHORT).show();
+                }}}}catch(Exception e){{Toast.makeText(this,"Download failed: "+e.getMessage(),Toast.LENGTH_LONG).show();}}
+              }});
+              setContentView(webView);
+              webView.loadUrl("https://appassets.androidplatform.net/assets/index.html");
+              askNotificationPermission();
+            }}
 
-                  webView = new WebView(this);
-
-                  WebSettings settings = webView.getSettings();
-                  settings.setJavaScriptEnabled(true);
-                  settings.setDomStorageEnabled(true);
-                  settings.setAllowFileAccess(true);
-                  settings.setAllowContentAccess(true);
-
-                  final WebViewAssetLoader assetLoader = new WebViewAssetLoader.Builder()
-                      .addPathHandler("/assets/", new WebViewAssetLoader.AssetsPathHandler(this))
-                      .build();
-
-                  webView.setWebViewClient(new WebViewClient() {{
-                      @Override
-                      public WebResourceResponse shouldInterceptRequest(
-                              WebView view, WebResourceRequest request) {{
-                          return assetLoader.shouldInterceptRequest(request.getUrl());
-                      }}
-                  }});
-
-                  webView.setWebChromeClient(new WebChromeClient() {{
-                      @Override
-                      public boolean onConsoleMessage(android.webkit.ConsoleMessage consoleMessage) {{
-                          android.util.Log.e("WebAppStudioWebView",
-                              consoleMessage.message() + " -- " +
-                              consoleMessage.sourceId() + ":" +
-                              consoleMessage.lineNumber());
-                          return true;
-                      }}
-
-                      @Override
-                      public boolean onShowFileChooser(
-                              WebView webView,
-                              ValueCallback<Uri[]> filePathCallback,
-                              FileChooserParams fileChooserParams) {{
-
-                          if (MainActivity.this.filePathCallback != null) {{
-                              MainActivity.this.filePathCallback.onReceiveValue(null);
-                              MainActivity.this.filePathCallback = null;
-                          }}
-
-                          MainActivity.this.filePathCallback = filePathCallback;
-
-                          try {{
-                              Intent intent = fileChooserParams.createIntent();
-                              startActivityForResult(
-                                  intent,
-                                  FILE_CHOOSER_REQUEST_CODE
-                              );
-                              return true;
-                          }} catch (ActivityNotFoundException exception) {{
-                              MainActivity.this.filePathCallback = null;
-                              return false;
-                          }}
-                      }}
-                  }});
-
-                  webView.loadUrl("https://appassets.androidplatform.net/assets/index.html");
-                  setContentView(webView);
+            private void handlePermission(PermissionRequest r) {{
+              String host=r.getOrigin()==null?"":r.getOrigin().getHost();
+              if(!"appassets.androidplatform.net".equals(host)){{r.deny();return;}}
+              ArrayList<String> nativePerms=new ArrayList<>(), resources=new ArrayList<>();
+              for(String x:r.getResources()){{
+                if(PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(x)){{nativePerms.add(android.Manifest.permission.CAMERA);resources.add(x);}}
+                else if(PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(x)){{nativePerms.add(android.Manifest.permission.RECORD_AUDIO);resources.add(x);}}
               }}
+              if(resources.isEmpty()){{r.deny();return;}}
+              ArrayList<String> missing=new ArrayList<>();
+              for(String x:nativePerms)if(Build.VERSION.SDK_INT>=23&&checkSelfPermission(x)!=PackageManager.PERMISSION_GRANTED)missing.add(x);
+              if(missing.isEmpty()){{r.grant(resources.toArray(new String[0]));return;}}
+              pendingRequest=r; pendingResources=resources.toArray(new String[0]);
+              requestPermissions(missing.toArray(new String[0]),WEB_PERMISSION);
+            }}
 
-              @Override
-              protected void onActivityResult(
-                      int requestCode,
-                      int resultCode,
-                      Intent data) {{
-                  super.onActivityResult(requestCode, resultCode, data);
-
-                  if (requestCode == FILE_CHOOSER_REQUEST_CODE) {{
-                      if (filePathCallback == null) {{
-                          return;
-                      }}
-
-                      Uri[] results = null;
-
-                      if (resultCode == Activity.RESULT_OK && data != null) {{
-                          results = WebChromeClient.FileChooserParams.parseResult(
-                              resultCode,
-                              data
-                          );
-                      }}
-
-                      filePathCallback.onReceiveValue(results);
-                      filePathCallback = null;
-                  }}
+            private void askNotificationPermission() {{
+              if(Build.VERSION.SDK_INT>=33){{
+                SharedPreferences pref=getSharedPreferences("was_native",MODE_PRIVATE);
+                if(!pref.getBoolean("notification_prompted",false)){{
+                  pref.edit().putBoolean("notification_prompted",true).apply();
+                  if(checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED)
+                    requestPermissions(new String[]{{android.Manifest.permission.POST_NOTIFICATIONS}},NOTIFY_PERMISSION);
+                }}
               }}
+            }}
 
-              @Override
-              public void onBackPressed() {{
-                  if (webView != null && webView.canGoBack()) {{
-                      webView.goBack();
-                  }} else {{
-                      super.onBackPressed();
-                  }}
+            private class FileBridge {{
+              @JavascriptInterface public void saveBase64File(String data,String name,String mime) {{
+                runOnUiThread(()->{{try{{
+                  saveBytes=Base64.decode(data,Base64.DEFAULT);
+                  saveName=(name==null||name.trim().isEmpty())?"download.bin":name.replaceAll("[^A-Za-z0-9._ -]","_");
+                  saveMime=(mime==null||mime.isEmpty())?"application/octet-stream":mime;
+                  Intent i=new Intent(Intent.ACTION_CREATE_DOCUMENT); i.addCategory(Intent.CATEGORY_OPENABLE);
+                  i.setType(saveMime); i.putExtra(Intent.EXTRA_TITLE,saveName); startActivityForResult(i,SAVE_FILE);
+                }}catch(Exception e){{Toast.makeText(MainActivity.this,"Could not prepare file: "+e.getMessage(),Toast.LENGTH_LONG).show();}}}});
               }}
+            }}
+
+            @Override public void onRequestPermissionsResult(int code,String[] perms,int[] results) {{
+              super.onRequestPermissionsResult(code,perms,results);
+              if(code==WEB_PERMISSION){{
+                if(geoCallback!=null){{boolean ok=false;for(int i=0;i<perms.length;i++)if((perms[i].equals(android.Manifest.permission.ACCESS_FINE_LOCATION)||perms[i].equals(android.Manifest.permission.ACCESS_COARSE_LOCATION))&&results[i]==PackageManager.PERMISSION_GRANTED)ok=true;geoCallback.invoke(geoOrigin,ok,false);geoCallback=null;}}
+                if(pendingRequest!=null){{boolean ok=true;for(int x:results)if(x!=PackageManager.PERMISSION_GRANTED)ok=false;if(ok)pendingRequest.grant(pendingResources);else pendingRequest.deny();pendingRequest=null;pendingResources=null;}}
+              }}
+            }}
+
+            @Override protected void onActivityResult(int code,int result,Intent data) {{
+              super.onActivityResult(code,result,data);
+              if(code==PICK_FILE){{if(filePathCallback!=null){{Uri[] out=(result==RESULT_OK&&data!=null)?WebChromeClient.FileChooserParams.parseResult(result,data):null;filePathCallback.onReceiveValue(out);filePathCallback=null;}}}}
+              else if(code==SAVE_FILE){{
+                if(result==RESULT_OK&&data!=null&&data.getData()!=null&&saveBytes!=null){{
+                  try(OutputStream os=getContentResolver().openOutputStream(data.getData())){{os.write(saveBytes);os.flush();Toast.makeText(this,"File saved successfully.",Toast.LENGTH_LONG).show();}}
+                  catch(Exception e){{Toast.makeText(this,"Save failed: "+e.getMessage(),Toast.LENGTH_LONG).show();}}
+                }} saveBytes=null;
+              }}
+            }}
+            @Override public void onBackPressed(){{if(webView!=null&&webView.canGoBack())webView.goBack();else super.onBackPressed();}}
           }}
           '''
-
-          (java_dir / "MainActivity.java").write_text(
-              java_code,
-              encoding="utf-8"
-          )
+          (java_dir / "MainActivity.java").write_text(java_code, encoding="utf-8")
 
           print("Project files copied successfully.")
           print("App:", app_name)
