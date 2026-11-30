@@ -1,6 +1,6 @@
 name: Build Real APK
 
-run-name: Build APK ${{ github.event.client_payload.buildId }}
+run-name: Build ${{ github.event.client_payload.buildType == 'aab' && 'AAB' || 'APK' }} ${{ github.event.client_payload.buildId }}
 
 on:
   repository_dispatch:
