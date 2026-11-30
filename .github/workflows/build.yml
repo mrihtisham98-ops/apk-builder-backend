@@ -3285,13 +3285,16 @@ jobs:
           key_bytes = base64.b64decode(record["keystoreBase64"], validate=True)
           if not key_bytes or len(key_bytes) > 2 * 1024 * 1024: raise SystemExit("ERROR: Keystore is empty or exceeds 2 MB.")
           Path("myapp/release-key.jks").write_bytes(key_bytes)
+          store_type = str(record.get("keystoreType", "JKS")).upper()
+          if store_type not in ("JKS", "PKCS12"): raise SystemExit("ERROR: Unsupported keystore type.")
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
               env.write("AAB_STORE_PASSWORD=" + str(record["storePassword"]) + "\n")
               env.write("AAB_KEY_ALIAS=" + str(record["keyAlias"]) + "\n")
               env.write("AAB_KEY_PASSWORD=" + str(record["keyPassword"]) + "\n")
+              env.write("AAB_STORE_TYPE=" + store_type + "\n")
           gradle = Path("myapp/app/build.gradle")
           content = gradle.read_text(encoding="utf-8")
-          signing_block = "\n    signingConfigs {\n        release {\n            storeFile file('../release-key.jks')\n            storePassword System.getenv('AAB_STORE_PASSWORD')\n            keyAlias System.getenv('AAB_KEY_ALIAS')\n            keyPassword System.getenv('AAB_KEY_PASSWORD')\n        }\n    }\n"
+          signing_block = "\n    signingConfigs {\n        release {\n            storeFile file('../release-key.jks')\n            storeType System.getenv('AAB_STORE_TYPE')\n            storePassword System.getenv('AAB_STORE_PASSWORD')\n            keyAlias System.getenv('AAB_KEY_ALIAS')\n            keyPassword System.getenv('AAB_KEY_PASSWORD')\n        }\n    }\n"
           content = content.replace("android {", "android {\n" + signing_block, 1)
           content = content.rsplit("\n}", 1)[0] + "\n\n    buildTypes {\n        release { signingConfig signingConfigs.release }\n    }\n}\n"
           gradle.write_text(content, encoding="utf-8")
