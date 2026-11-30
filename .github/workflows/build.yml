@@ -2991,12 +2991,22 @@ jobs:
               raise SystemExit("ERROR: Could not determine the Android package name.")
           package_name = package_match.group(1)
 
-          old_handler = '.addPathHandler("/assets/", new WebViewAssetLoader.AssetsPathHandler(this))'
+          # Match the generated Java call regardless of formatting/whitespace.
+          # MainActivity currently emits: .addPathHandler("/assets/",new WebViewAssetLoader.AssetsPathHandler(this))
+          old_handler_pattern = re.compile(
+              r'\.addPathHandler\(\s*"/assets/"\s*,\s*'
+              r'new\s+WebViewAssetLoader\.AssetsPathHandler\(\s*this\s*\)\s*\)'
+          )
           new_handler = '.addPathHandler("/assets/", new EncryptedAssetsPathHandler(this))'
-          if old_handler in source:
-              source = source.replace(old_handler, new_handler, 1)
-          elif new_handler not in source:
-              raise SystemExit("ERROR: Could not find the WebViewAssetLoader assets handler to replace.")
+          if old_handler_pattern.search(source):
+              source, replacements = old_handler_pattern.subn(new_handler, source, count=1)
+              if replacements != 1:
+                  raise SystemExit("ERROR: Failed to replace the WebViewAssetLoader assets handler.")
+              print("Protected assets handler installed in MainActivity.java.")
+          elif 'new EncryptedAssetsPathHandler(this)' in source:
+              print("Protected assets handler already installed — skipping replacement.")
+          else:
+              raise SystemExit("ERROR: Could not locate the WebViewAssetLoader /assets/ handler in MainActivity.java. Check generated source format.")
 
           if "WebView.setWebContentsDebuggingEnabled(false);" not in source:
               source = source.replace(
