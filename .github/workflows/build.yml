@@ -2161,7 +2161,7 @@ jobs:
 
           cat > myapp/build.gradle <<'EOF'
           plugins {
-              id 'com.android.application' version '8.1.0' apply false
+              id 'com.android.application' version '8.10.0' apply false
           }
           EOF
 
@@ -2172,12 +2172,12 @@ jobs:
 
           android {
               namespace 'com.app.builder'
-              compileSdk 34
+              compileSdk 36
 
               defaultConfig {
                   applicationId 'com.app.builder'
                   minSdk 21
-                  targetSdk 34
+                  targetSdk 36
                   versionCode 1
                   versionName '1.0'
               }
@@ -2198,10 +2198,9 @@ jobs:
 
           gradle_file = Path("myapp/app/build.gradle")
           content = gradle_file.read_text(encoding="utf-8")
-          content = content.replace(
-              "com.app.builder",
-              config["packageName"]
-          )
+          content = content.replace("com.app.builder", config["packageName"])
+          content = content.replace("versionCode 1", "versionCode " + str(int(config.get("versionCode", 1))))
+          content = content.replace("versionName '1.0'", "versionName '" + str(config.get("versionName", "1.0.0")).replace("'", "") + "'")
           gradle_file.write_text(content, encoding="utf-8")
           PY
         env:
@@ -3260,6 +3259,45 @@ jobs:
           print("Original readable asset files removed from APK assets.")
           PY
 
+      - name: Prepare temporary AAB signing configuration
+        if: ${{ github.event.client_payload.buildType == 'aab' }}
+        env:
+          SIGNING_JSON: ${{ toJson(github.event.client_payload.signing) }}
+          AAB_VAULT_MASTER_KEY: ${{ secrets.AAB_VAULT_MASTER_KEY }}
+        run: |
+          python3 - <<'PY'
+          import base64, json, os, urllib.request
+          from pathlib import Path
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          payload = json.loads(os.environ.get("SIGNING_JSON", "null") or "null")
+          if not isinstance(payload, dict) or not payload.get("encryptedSigningDownloadUrl"):
+              raise SystemExit("ERROR: Encrypted AAB signing package is missing.")
+          master = base64.b64decode(os.environ.get("AAB_VAULT_MASTER_KEY", ""), validate=True)
+          if len(master) != 32: raise SystemExit("ERROR: GitHub secret AAB_VAULT_MASTER_KEY must decode to exactly 32 bytes.")
+          request = urllib.request.Request(payload["encryptedSigningDownloadUrl"], headers={"User-Agent":"Web-App-Studio-AAB-Builder"})
+          with urllib.request.urlopen(request, timeout=60) as response: encrypted = response.read()
+          if len(encrypted) < 29 or len(encrypted) > 4 * 1024 * 1024: raise SystemExit("ERROR: Encrypted signing package is invalid or too large.")
+          nonce, tag, ciphertext = encrypted[:12], encrypted[12:28], encrypted[28:]
+          record = json.loads(AESGCM(master).decrypt(nonce, ciphertext + tag, None))
+          for name in ("storePassword", "keyPassword", "keyAlias"):
+              if not record.get(name): raise SystemExit("ERROR: Missing signing field: " + name)
+              print("::add-mask::" + str(record[name]))
+          key_bytes = base64.b64decode(record["keystoreBase64"], validate=True)
+          if not key_bytes or len(key_bytes) > 2 * 1024 * 1024: raise SystemExit("ERROR: Keystore is empty or exceeds 2 MB.")
+          Path("myapp/release-key.jks").write_bytes(key_bytes)
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              env.write("AAB_STORE_PASSWORD=" + str(record["storePassword"]) + "\n")
+              env.write("AAB_KEY_ALIAS=" + str(record["keyAlias"]) + "\n")
+              env.write("AAB_KEY_PASSWORD=" + str(record["keyPassword"]) + "\n")
+          gradle = Path("myapp/app/build.gradle")
+          content = gradle.read_text(encoding="utf-8")
+          signing_block = "\n    signingConfigs {\n        release {\n            storeFile file('../release-key.jks')\n            storePassword System.getenv('AAB_STORE_PASSWORD')\n            keyAlias System.getenv('AAB_KEY_ALIAS')\n            keyPassword System.getenv('AAB_KEY_PASSWORD')\n        }\n    }\n"
+          content = content.replace("android {", "android {\n" + signing_block, 1)
+          content = content.rsplit("\n}", 1)[0] + "\n\n    buildTypes {\n        release { signingConfig signingConfigs.release }\n    }\n}\n"
+          gradle.write_text(content, encoding="utf-8")
+          print("Temporary encrypted signing package decrypted for this build.")
+          PY
+
       - name: Enable AndroidX
         run: |
           cat > myapp/gradle.properties <<'EOF'
@@ -3267,17 +3305,24 @@ jobs:
           android.enableJetifier=true
           EOF
 
-      - name: Install Gradle 8.0
+      - name: Install Gradle 8.11.1
         run: |
-          curl -fsSL https://services.gradle.org/distributions/gradle-8.0-bin.zip -o /tmp/gradle.zip
+          curl -fsSL https://services.gradle.org/distributions/gradle-8.11.1-bin.zip -o /tmp/gradle.zip
           unzip -q /tmp/gradle.zip -d /tmp
-          /tmp/gradle-8.0/bin/gradle wrapper --gradle-version 8.0 --project-dir myapp
+          /tmp/gradle-8.11.1/bin/gradle wrapper --gradle-version 8.11.1 --project-dir myapp
 
       - name: Build APK
         run: |
           cd myapp
           chmod +x gradlew
           ./gradlew assembleDebug
+
+      - name: Build signed Android App Bundle (AAB)
+        if: ${{ github.event.client_payload.buildType == 'aab' }}
+        run: |
+          cd myapp
+          ./gradlew bundleRelease
+          test -s app/build/outputs/bundle/release/app-release.aab
 
       - name: Upload APK to Public GitHub Release
         env:
@@ -3292,10 +3337,32 @@ jobs:
             exit 1
           fi
 
-          gh release create "$TAG" "$APK" \
+          FILES=("$APK")
+          if [ "${{ github.event.client_payload.buildType }}" = "aab" ]; then
+            AAB="myapp/app/build/outputs/bundle/release/app-release.aab"
+            if [ ! -s "$AAB" ]; then echo "ERROR: Signed AAB file not found."; exit 1; fi
+            FILES+=("$AAB")
+          fi
+          gh release create "$TAG" "${FILES[@]}" \
             --repo "$GITHUB_REPOSITORY" \
-            --title "APK ${BUILD_ID}" \
-            --notes "Your APK build is complete."
+            --title "Android Build ${BUILD_ID}" \
+            --notes "Build output. AAB is release-signed when requested."
+
+      - name: Delete temporary encrypted signing package from R2
+        if: always() && github.event.client_payload.buildType == 'aab'
+        env:
+          BUILD_ID: ${{ github.event.client_payload.buildId }}
+          AAB_VAULT_MASTER_KEY: ${{ secrets.AAB_VAULT_MASTER_KEY }}
+        run: |
+          curl -fsS -X POST "https://apk-backend-ujf8.vercel.app/api/r2-delete-signing" \
+            -H "Authorization: Bearer ${AAB_VAULT_MASTER_KEY}" \
+            -H "Content-Type: application/json" \
+            --data "{\"buildId\":\"${BUILD_ID}\"}" || echo "WARNING: temporary encrypted signing object cleanup failed."
+
+      - name: Remove temporary signing material
+        if: always()
+        run: |
+          rm -f myapp/release-key.jks
 
       - name: Delete Temporary Build Branch
         if: always()
