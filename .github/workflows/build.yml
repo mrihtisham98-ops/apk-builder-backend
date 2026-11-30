@@ -725,6 +725,7 @@ jobs:
                 }}
               }});
               webView.addJavascriptInterface(new FileBridge(),"AndroidFile");
+              webView.addJavascriptInterface(new NotificationsBridge(),"AndroidNotifications");
               webView.setWebChromeClient(new WebChromeClient() {{
                 @Override public boolean onConsoleMessage(ConsoleMessage m) {{ android.util.Log.e("WASWebView",m.message()+" "+m.sourceId()+":"+m.lineNumber()); return true; }}
                 @Override public void onPermissionRequest(PermissionRequest r) {{ runOnUiThread(()->handlePermission(r)); }}
@@ -751,6 +752,7 @@ jobs:
               }});
               setContentView(webView);
               webView.loadUrl("https://appassets.androidplatform.net/assets/index.html");
+              ensureNotificationChannel();
               askNotificationPermission();
             }}
 
@@ -778,6 +780,49 @@ jobs:
                   if(checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED)
                     requestPermissions(new String[]{{android.Manifest.permission.POST_NOTIFICATIONS}},NOTIFY_PERMISSION);
                 }}
+              }}
+            }}
+
+            private static final String NOTIFICATION_CHANNEL_ID = "web_app_studio_default";
+
+            private void ensureNotificationChannel() {{
+              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {{
+                NotificationManager manager = (NotificationManager)getSystemService(NOTIFICATION_SERVICE);
+                if (manager != null && manager.getNotificationChannel(NOTIFICATION_CHANNEL_ID) == null) {{
+                  NotificationChannel channel = new NotificationChannel(
+                    NOTIFICATION_CHANNEL_ID, "App notifications", NotificationManager.IMPORTANCE_DEFAULT);
+                  channel.setDescription("Notifications sent by this app");
+                  manager.createNotificationChannel(channel);
+                }}
+              }}
+            }}
+
+            private class NotificationsBridge {{
+              @JavascriptInterface public void show(String title, String message) {{
+                runOnUiThread(() -> {{
+                  try {{
+                    if (Build.VERSION.SDK_INT >= 33 &&
+                        checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {{
+                      Toast.makeText(MainActivity.this, "Please allow Notifications in Android app settings.", Toast.LENGTH_LONG).show();
+                      return;
+                    }}
+                    ensureNotificationChannel();
+                    Notification.Builder builder;
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {{
+                      builder = new Notification.Builder(MainActivity.this, NOTIFICATION_CHANNEL_ID);
+                    }} else {{
+                      builder = new Notification.Builder(MainActivity.this);
+                    }}
+                    builder.setSmallIcon(android.R.drawable.ic_dialog_info)
+                      .setContentTitle(title == null || title.trim().isEmpty() ? "App notification" : title)
+                      .setContentText(message == null ? "" : message)
+                      .setAutoCancel(true);
+                    NotificationManager manager = (NotificationManager)getSystemService(NOTIFICATION_SERVICE);
+                    if (manager != null) manager.notify((int)(System.currentTimeMillis() & 0x7fffffff), builder.build());
+                  }} catch (Exception e) {{
+                    Toast.makeText(MainActivity.this, "Notification failed: " + e.getMessage(), Toast.LENGTH_LONG).show();
+                  }}
+                }});
               }}
             }}
 
