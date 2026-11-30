@@ -7,9 +7,9 @@ const { applyAdMobIntegration } = require('../lib/admob-injector');
 // [NEW] R2 Integration ke liye AWS SDK imports
 const { S3Client, PutObjectCommand, GetObjectCommand, DeleteObjectCommand } = require('@aws-sdk/client-s3');
 const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
- 
+
 const app = express();
- 
+
 // ============================================================
 // CORS CONFIGURATION
 // - Vercel par deployment protection ke saath preflight 401
@@ -20,29 +20,29 @@ const app = express();
 const ALLOWED_ORIGINS = process.env.ALLOWED_ORIGINS
     ? process.env.ALLOWED_ORIGINS.split(',').map(o => o.trim())
     : '*';
- 
+
 app.use(cors({
     origin: ALLOWED_ORIGINS,
     methods: ['GET', 'POST', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization'],
     credentials: false
 }));
- 
+
 // Explicit OPTIONS preflight handler (Vercel par zaroori)
 app.options('*', (req, res) => {
     res.status(204).end();
 });
- 
+
 // [CHANGE 1] JSON body limit 50mb -> 100mb
 // NOTE: Vercel par ye kaam NAHI karega jab tak
 // VERCEL_SUPPORT_LARGE_REQUEST_BODY=1 set na ho.
 // 4.5 MB default limit Vercel khud enforce karta hai.
 app.use(express.json({ limit: '100mb' }));
- 
+
 const GITHUB_TOKEN = process.env.GITHUB_TOKEN;
 const GITHUB_REPO = 'mrihtisham98-ops/apk-builder-backend';
 const API = `https://api.github.com/repos/${GITHUB_REPO}`;
- 
+
 const github = axios.create({
     headers: {
         Authorization: `Bearer ${GITHUB_TOKEN}`,
@@ -52,16 +52,16 @@ const github = axios.create({
     // [CHANGE 2] 30s -> 60s (bade projects ke liye)
     timeout: 60000
 });
- 
+
 // ============================================================
 // PROJECT FILE HELPERS
 // ============================================================
- 
+
 function flattenFiles(obj, prefix = '', output = []) {
     if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
         throw new Error('Invalid project files.');
     }
- 
+
     for (const [name, value] of Object.entries(obj)) {
         if (
             !name ||
@@ -72,9 +72,9 @@ function flattenFiles(obj, prefix = '', output = []) {
         ) {
             throw new Error('Invalid file name: ' + name);
         }
- 
+
         const relative = prefix ? `${prefix}/${name}` : name;
- 
+
         if (value && typeof value === 'object' && !Array.isArray(value)) {
             flattenFiles(value, relative, output);
         } else if (typeof value === 'string') {
@@ -83,33 +83,33 @@ function flattenFiles(obj, prefix = '', output = []) {
             throw new Error('Invalid file content: ' + relative);
         }
     }
- 
+
     return output;
 }
- 
+
 async function createBlob(content, encoding = 'utf-8') {
     const response = await github.post(`${API}/git/blobs`, {
         content,
         encoding
     });
- 
+
     return response.data.sha;
 }
- 
+
 // ============================================================
 // [CHANGE 3] BINARY FILE DETECTION
 // Images/fonts ko UTF-8 se encode karne par bytes corrupt
 // ho jate hain. Ye helpers base64 payload ko lossless
 // transfer karte hain.
 // ============================================================
- 
+
 function isBinaryContent(content) {
     if (typeof content !== 'string' || !content) return false;
- 
+
     if (/^data:(image|font|application)\/[a-zA-Z0-9.+-]+;base64,/i.test(content)) {
         return true;
     }
- 
+
     if (
         content.length > 40 &&
         /^[A-Za-z0-9+/]+={0,2}$/.test(content) &&
@@ -117,14 +117,14 @@ function isBinaryContent(content) {
     ) {
         return true;
     }
- 
+
     if (content.includes('\u0000')) {
         return true;
     }
- 
+
     return false;
 }
- 
+
 function extractBase64Content(content) {
     const dataUri = content.match(
         /^data:(image|font|application)\/[a-zA-Z0-9.+-]+;base64,(.+)$/i
@@ -132,12 +132,12 @@ function extractBase64Content(content) {
     if (dataUri) return dataUri[2];
     return content;
 }
- 
+
 // ============================================================
 // [NEW] R2 SECURE UPLOAD URL GENERATOR
 // Ye endpoint frontend ko ek secure temporary link dega
 // ============================================================
- 
+
 const r2Client = new S3Client({
     region: 'auto',
     endpoint: `https://${process.env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`,
@@ -151,7 +151,7 @@ const r2Client = new S3Client({
         secretAccessKey: process.env.R2_SECRET_ACCESS_KEY,
     },
 });
- 
+
 app.post('/api/r2-upload-url', async (req, res) => {
     try {
         const requiredEnv = ['R2_ACCOUNT_ID', 'R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY', 'R2_BUCKET_NAME'];
@@ -162,55 +162,55 @@ app.post('/api/r2-upload-url', async (req, res) => {
                 error: `Missing R2 environment variables: ${missingEnv.join(', ')}`
             });
         }
- 
+
         const { buildId } = req.body || {};
- 
+
         if (!buildId) {
             return res.status(400).json({ success: false, error: 'buildId is required' });
         }
- 
+
         // File ka naam R2 mein kaisa hoga (e.g. uploads/1234-5678.zip)
         const fileKey = `uploads/${buildId}.zip`;
- 
+
         // Ek temporary upload link banayein jo 10 minute tak valid ho
         const command = new PutObjectCommand({
             Bucket: process.env.R2_BUCKET_NAME,
             Key: fileKey,
             ContentType: 'application/zip',
         });
- 
+
         const uploadUrl = await getSignedUrl(r2Client, command, { expiresIn: 600 });
- 
+
         return res.json({
             success: true,
             uploadUrl: uploadUrl,
             fileKey: fileKey
         });
- 
+
     } catch (error) {
         console.error('R2 Upload URL Error:', error);
         return res.status(500).json({ success: false, error: error.message });
     }
 });
- 
- 
+
+
 // ============================================================
 // [NEW] R2 UPLOAD COMPLETE & TRIGGER BUILD
 // Frontend upload complete hone ke baad ye chhoti request bhejega
 // ============================================================
- 
+
 app.post('/api/r2-upload-complete', async (req, res) => {
     try {
         const { buildId, fileKey, appName, packageName, adMob, appIcon, buildType, aabSigning, versionCode, versionName } = req.body;
- 
+
         if (!buildId || !fileKey) {
             return res.status(400).json({ success: false, error: 'buildId and fileKey are required' });
         }
- 
+
         if (!GITHUB_TOKEN) {
             return res.status(500).json({ success: false, error: 'GITHUB_TOKEN is not configured.' });
         }
- 
+
         // Only allow the ZIP belonging to this build ID.
         const expectedFileKey = `uploads/${buildId}.zip`;
         if (fileKey !== expectedFileKey) {
@@ -219,7 +219,7 @@ app.post('/api/r2-upload-complete', async (req, res) => {
                 error: 'Invalid R2 fileKey for this buildId.'
             });
         }
- 
+
         const requiredEnv = [
             'R2_ACCOUNT_ID',
             'R2_ACCESS_KEY_ID',
@@ -233,7 +233,7 @@ app.post('/api/r2-upload-complete', async (req, res) => {
                 error: `Missing R2 environment variables: ${missingEnv.join(', ')}`
             });
         }
- 
+
         const config = {
             buildId,
             appName: String(appName || 'App').slice(0, 60),
@@ -244,7 +244,7 @@ app.post('/api/r2-upload-complete', async (req, res) => {
             r2ZipKey: fileKey,
             iconPath: null
         };
- 
+
         // Upload the selected launcher icon separately to R2. The icon is
         // intentionally not placed in the GitHub dispatch payload because
         // GitHub repository_dispatch payloads have a small size limit.
@@ -257,7 +257,7 @@ app.post('/api/r2-upload-complete', async (req, res) => {
                     error: 'App icon must be a valid PNG, JPG or WebP data URL.'
                 });
             }
- 
+
             const iconBuffer = Buffer.from(iconMatch[2], 'base64');
             if (!iconBuffer.length || iconBuffer.length > 10 * 1024 * 1024) {
                 return res.status(400).json({
@@ -265,7 +265,7 @@ app.post('/api/r2-upload-complete', async (req, res) => {
                     error: 'App icon must be between 1 byte and 10 MB.'
                 });
             }
- 
+
             const extension = iconMatch[1] === 'jpeg' ? 'jpg' : iconMatch[1];
             const iconKey = `icons/${buildId}/app-icon.${extension}`;
             await r2Client.send(new PutObjectCommand({
@@ -274,7 +274,7 @@ app.post('/api/r2-upload-complete', async (req, res) => {
                 Body: iconBuffer,
                 ContentType: `image/${iconMatch[1] === 'jpg' ? 'jpeg' : iconMatch[1]}`
             }));
- 
+
             const iconCommand = new GetObjectCommand({
                 Bucket: process.env.R2_BUCKET_NAME,
                 Key: iconKey
@@ -286,7 +286,7 @@ app.post('/api/r2-upload-complete', async (req, res) => {
             );
             config.iconPath = `app-icon.${extension}`;
         }
- 
+
         // GitHub Actions cannot access Vercel environment variables.
         // Create a temporary signed GET URL so the workflow can fetch
         // the ZIP directly from R2 without exposing R2 credentials.
@@ -299,7 +299,7 @@ app.post('/api/r2-upload-complete', async (req, res) => {
             downloadCommand,
             { expiresIn: 3600 }
         );
- 
+
         let keystoreDownloadUrl = null;
         let signingPayload = null;
         if (buildType === 'aab') {
@@ -331,7 +331,7 @@ app.post('/api/r2-upload-complete', async (req, res) => {
             keystoreDownloadUrl = await getSignedUrl(r2Client, new GetObjectCommand({ Bucket: process.env.R2_BUCKET_NAME, Key: keyObject }), { expiresIn: 3600 });
             signingPayload = { encryptedSigningDownloadUrl: keystoreDownloadUrl };
         }
- 
+
         // GitHub dispatch trigger karein
         await github.post(`${API}/dispatches`, {
             event_type: 'build_apk',
@@ -346,13 +346,13 @@ app.post('/api/r2-upload-complete', async (req, res) => {
                 source: 'r2'
             }
         });
- 
+
         return res.json({
             success: true,
             buildId,
             message: buildType === 'aab' ? 'Signed AAB build started successfully.' : 'APK build started successfully.'
         });
- 
+
     } catch (error) {
         console.error('R2 Complete Error:', error.response?.data || error.message);
         return res.status(500).json({ 
@@ -361,16 +361,16 @@ app.post('/api/r2-upload-complete', async (req, res) => {
         });
     }
 });
- 
- 
+
+
 // ============================================================
 // APK BUILD ENDPOINT (Legacy - Direct files)
 // ============================================================
- 
+
 app.post('/api/cloud-build-apk', async (req, res) => {
     let branch = null;
     let buildId = null;
- 
+
     try {
         if (!GITHUB_TOKEN) {
             return res.status(500).json({
@@ -378,17 +378,17 @@ app.post('/api/cloud-build-apk', async (req, res) => {
                 error: 'GITHUB_TOKEN is not configured.'
             });
         }
- 
+
         const { appName, packageName, iconBase64: appIcon, files } = req.body;
         const adMob = req.body.adMob || { enabled: false };
- 
+
         if (!appName || !packageName || !files) {
             return res.status(400).json({
                 success: false,
                 error: 'App name, package name and project files are required.'
             });
         }
- 
+
         if (
             !/^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$/.test(packageName)
         ) {
@@ -397,53 +397,53 @@ app.post('/api/cloud-build-apk', async (req, res) => {
                 error: 'Invalid package name. Example: com.example.myapp'
             });
         }
- 
+
         let projectFiles = flattenFiles(files);
- 
+
         if (!projectFiles.some(file => file.path === 'index.html')) {
             return res.status(400).json({
                 success: false,
                 error: 'Project must contain a root index.html file.'
             });
         }
- 
+
         // AdMob Integration
         const admobFiles = {};
- 
+
         for (const file of projectFiles) {
             admobFiles[file.path] = file.content;
         }
- 
+
         const adMobResult = applyAdMobIntegration(admobFiles, adMob);
- 
+
         console.log('[AdMob]', adMobResult.reason);
- 
+
         projectFiles = Object.entries(admobFiles).map(([path, content]) => ({
             path,
             content
         }));
- 
+
         buildId = crypto.randomUUID();
         branch = `build-${buildId}`;
         const buildFolder = `.build-input/${buildId}`;
- 
+
         const config = {
             buildId,
             appName: String(appName).slice(0, 60),
             packageName,
             iconPath: null
         };
- 
+
         const entries = [];
         let totalBytes = 0;
         // [CHANGE 4] 50 MB -> 100 MB
         const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
- 
+
         // Upload project files.
         for (const file of projectFiles) {
             let blobContent;
             let byteLength;
- 
+
             if (isBinaryContent(file.content)) {
                 // Binary asset: decode -> re-encode base64 (lossless)
                 const base64 = extractBase64Content(file.content);
@@ -455,17 +455,17 @@ app.post('/api/cloud-build-apk', async (req, res) => {
                 byteLength = Buffer.byteLength(file.content, 'utf8');
                 blobContent = Buffer.from(file.content, 'utf8').toString('base64');
             }
- 
+
             totalBytes += byteLength;
- 
+
             if (totalBytes > MAX_UPLOAD_BYTES) {
                 throw new Error(
                     'Project is too large for this upload endpoint. Maximum supported size is 100 MB.'
                 );
             }
- 
+
             const sha = await createBlob(blobContent, 'base64');
- 
+
             entries.push({
                 path: `${buildFolder}/project/${file.path}`,
                 mode: '100644',
@@ -473,91 +473,91 @@ app.post('/api/cloud-build-apk', async (req, res) => {
                 sha
             });
         }
- 
+
         // Upload optional app icon.
         if (appIcon && typeof appIcon === 'string') {
             const match = appIcon.match(
                 /^data:image\/(png|jpeg|jpg|webp);base64,(.+)$/
             );
- 
+
             if (!match) {
                 throw new Error('App icon must be PNG, JPG or WebP.');
             }
- 
+
             const iconBuffer = Buffer.from(match[2], 'base64');
- 
+
             if (totalBytes + iconBuffer.length > MAX_UPLOAD_BYTES) {
                 throw new Error(
                     'Project and icon exceed the 100 MB upload limit.'
                 );
             }
- 
+
             totalBytes += iconBuffer.length;
- 
+
             const extension = match[1] === 'jpeg' ? 'jpg' : match[1];
             const iconPath = `${buildFolder}/app-icon.${extension}`;
- 
+
             const iconSha = await createBlob(
                 iconBuffer.toString('base64'),
                 'base64'
             );
- 
+
             entries.push({
                 path: iconPath,
                 mode: '100644',
                 type: 'blob',
                 sha: iconSha
             });
- 
+
             config.iconPath = `app-icon.${extension}`;
         }
- 
+
         // Save build configuration.
         const configSha = await createBlob(
             Buffer.from(JSON.stringify(config), 'utf8').toString('base64'),
             'base64'
         );
- 
+
         entries.push({
             path: `${buildFolder}/build-config.json`,
             mode: '100644',
             type: 'blob',
             sha: configSha
         });
- 
+
         // Get repository default branch.
         const repoInfo = await github.get(API);
         const defaultBranch = repoInfo.data.default_branch;
- 
+
         const refResponse = await github.get(
             `${API}/git/ref/heads/${defaultBranch}`
         );
- 
+
         const parentSha = refResponse.data.object.sha;
- 
+
         const commitResponse = await github.get(
             `${API}/git/commits/${parentSha}`
         );
- 
+
         // Create temporary build tree.
         const treeResponse = await github.post(`${API}/git/trees`, {
             base_tree: commitResponse.data.tree.sha,
             tree: entries
         });
- 
+
         // Create temporary commit.
         const commit = await github.post(`${API}/git/commits`, {
             message: `Temporary APK build ${buildId}`,
             tree: treeResponse.data.sha,
             parents: [parentSha]
         });
- 
+
         // Create temporary branch.
         await github.post(`${API}/git/refs`, {
             ref: `refs/heads/${branch}`,
             sha: commit.data.sha
         });
- 
+
         // Trigger GitHub Actions.
         await github.post(`${API}/dispatches`, {
             event_type: 'build_apk',
@@ -566,16 +566,16 @@ app.post('/api/cloud-build-apk', async (req, res) => {
                 ref: branch
             }
         });
- 
+
         return res.json({
             success: true,
             buildId,
             message: 'APK build started successfully.'
         });
- 
+
     } catch (error) {
         const githubError = error.response?.data;
- 
+
         // Detailed logging taake actual reason pata chale
         console.error('APK BUILD ERROR:', {
             message: error.message,
@@ -583,14 +583,14 @@ app.post('/api/cloud-build-apk', async (req, res) => {
             githubError: githubError,
             buildId: buildId || null
         });
- 
+
         // [CHANGE 5] Meaningful HTTP status
         let statusCode = 500;
         let errorMessage =
             error.response?.data?.message ||
             error.message ||
             'Could not start APK build.';
- 
+
         if (error.response?.status === 401 || error.response?.status === 403) {
             statusCode = 502;
             errorMessage = 'GitHub authentication failed. Check GITHUB_TOKEN permissions.';
@@ -603,20 +603,20 @@ app.post('/api/cloud-build-apk', async (req, res) => {
         } else if (error.message?.includes('too large')) {
             statusCode = 413;
         }
- 
+
         const payload = {
             success: false,
             error: errorMessage
         };
- 
+
         if (buildId) {
             payload.buildId = buildId;
         }
- 
+
         return res.status(statusCode).json(payload);
     }
 });
- 
+
 // ============================================================
 // APK BUILD STATUS + GITHUB ACTIONS FAILURE DIAGNOSTICS
 // Returns the failed workflow/job/step and extracts structured
@@ -629,28 +629,28 @@ function stripAnsiAndTimestamps(line) {
         .replace(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s+/, '')
         .trimEnd();
 }
- 
+
 function extractGitHubLogText(rawData) {
     if (!rawData) return '';
     const buffer = Buffer.isBuffer(rawData)
         ? rawData
         : (typeof rawData === 'string' ? Buffer.from(rawData, 'utf8') : Buffer.from(rawData));
     if (!buffer.length) return '';
- 
+
     // GitHub's /actions/jobs/{id}/logs endpoint redirects to a signed URL that
     // may return either plain UTF-8 text (single job log) or a ZIP archive.
     const isZip = buffer.length >= 4 && buffer.readUInt32LE(0) === 0x04034b50;
     if (!isZip) {
         return buffer.toString('utf8');
     }
- 
+
     const texts = [];
     let eocd = -1;
     for (let i = Math.max(0, buffer.length - 65557); i <= buffer.length - 22; i++) {
         if (buffer.readUInt32LE(i) === 0x06054b50) eocd = i;
     }
     if (eocd < 0) return buffer.toString('utf8');
- 
+
     const entries = buffer.readUInt16LE(eocd + 10);
     let offset = buffer.readUInt32LE(eocd + 16);
     for (let n = 0; n < entries && offset + 46 <= buffer.length; n++) {
@@ -676,11 +676,11 @@ function extractGitHubLogText(rawData) {
     }
     return texts.length ? texts.join('\n') : buffer.toString('utf8');
 }
- 
+
 function inferPossibleBuildCause(errorText, failedSteps = []) {
     const combined = `${failedSteps.join(' ')}\n${errorText || ''}`;
     if (!combined.trim()) return '';
- 
+
     if (/Font Awesome is used in this project, but no local font files|No font files in APK assets/i.test(combined)) {
         return 'Font Awesome icons were detected in the project, but their local webfont files (.woff2/.ttf) were not bundled into APK assets.';
     }
@@ -719,13 +719,13 @@ function inferPossibleBuildCause(errorText, failedSteps = []) {
     }
     return '';
 }
- 
+
 function analyzeGitHubBuildLogs(logText, failedSteps = []) {
     const rawLines = String(logText || '')
         .split(/\r?\n/)
         .map(stripAnsiAndTimestamps)
         .filter(line => line.trim().length > 0);
- 
+
     if (!rawLines.length) {
         return {
             errorMessage: '',
@@ -734,7 +734,7 @@ function analyzeGitHubBuildLogs(logText, failedSteps = []) {
             possibleCause: inferPossibleBuildCause('', failedSteps)
         };
     }
- 
+
     // Isolate the section around ##[error] or the failed step if present
     let focusedLines = rawLines;
     const ghErrorIndices = [];
@@ -743,7 +743,7 @@ function analyzeGitHubBuildLogs(logText, failedSteps = []) {
             ghErrorIndices.push(i);
         }
     }
- 
+
     if (failedSteps.length) {
         const primaryStep = failedSteps[0].toLowerCase();
         const stepStart = rawLines.findIndex(l => l.toLowerCase().includes(primaryStep));
@@ -751,10 +751,10 @@ function analyzeGitHubBuildLogs(logText, failedSteps = []) {
             focusedLines = rawLines.slice(Math.max(0, stepStart - 2));
         }
     }
- 
+
     const strongErrorPattern = /(^##\[error\]|\bERROR:|\bFATAL:|\bException:|\bFAILURE:|Execution failed for task|AAPT:\s*error:|SyntaxError:|ReferenceError:|TypeError:|SystemExit:|raise SystemExit|Manifest merger failed|Could not resolve|cannot find symbol|No space left on device|OutOfMemoryError|Process completed with exit code [1-9]\d*)/i;
     const generalErrorPattern = /(^|\s)(error:|error\b|fatal:|exception|failed|failure|missing:|execution failed|could not|cannot find|not found|permission denied|timed out|invalid)(\s|:|$)/i;
- 
+
     let primaryErrorMessage = '';
     for (let i = 0; i < focusedLines.length; i++) {
         const cleanLine = focusedLines[i].replace(/^##\[error\]\s*/i, '').trim();
@@ -766,7 +766,7 @@ function analyzeGitHubBuildLogs(logText, failedSteps = []) {
     if (!primaryErrorMessage && ghErrorIndices.length) {
         primaryErrorMessage = rawLines[ghErrorIndices[0]].replace(/^##\[error\]\s*/i, '').trim();
     }
- 
+
     const selectedIndices = new Set();
     for (let i = 0; i < focusedLines.length; i++) {
         if (strongErrorPattern.test(focusedLines[i]) || generalErrorPattern.test(focusedLines[i])) {
@@ -777,7 +777,7 @@ function analyzeGitHubBuildLogs(logText, failedSteps = []) {
             }
         }
     }
- 
+
     let extractedLines = [];
     if (selectedIndices.size > 0) {
         const sortedIdx = Array.from(selectedIndices).sort((a, b) => a - b);
@@ -785,7 +785,7 @@ function analyzeGitHubBuildLogs(logText, failedSteps = []) {
     } else {
         extractedLines = focusedLines.slice(-60).map(l => l.replace(/^##\[error\]\s*/i, '[ERROR] '));
     }
- 
+
     // Deduplicate consecutive identical lines while preserving order
     const dedupedLines = [];
     for (const line of extractedLines) {
@@ -793,15 +793,15 @@ function analyzeGitHubBuildLogs(logText, failedSteps = []) {
             dedupedLines.push(line);
         }
     }
- 
+
     const finalLines = dedupedLines.slice(-80);
     if (!primaryErrorMessage && finalLines.length) {
         primaryErrorMessage = finalLines.find(l => /error|failed|exception|fatal/i.test(l)) || finalLines[finalLines.length - 1];
     }
- 
+
     const errorDetails = finalLines.join('\n').slice(-18000);
     const possibleCause = inferPossibleBuildCause(`${primaryErrorMessage}\n${errorDetails}`, failedSteps);
- 
+
     return {
         errorMessage: primaryErrorMessage,
         logLines: finalLines,
@@ -809,7 +809,7 @@ function analyzeGitHubBuildLogs(logText, failedSteps = []) {
         possibleCause
     };
 }
- 
+
 app.post('/api/r2-delete-signing', async (req, res) => {
     try {
         const supplied = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
@@ -824,7 +824,7 @@ app.post('/api/r2-delete-signing', async (req, res) => {
         return res.status(500).json({ success: false, error: 'Could not delete temporary signing package.' });
     }
 });
- 
+
 app.get('/api/build-status/:buildId', async (req, res) => {
     try {
         const buildId = req.params.buildId;
@@ -834,7 +834,7 @@ app.get('/api/build-status/:buildId', async (req, res) => {
         if (!GITHUB_TOKEN) {
             return res.status(500).json({ success: false, error: 'GITHUB_TOKEN is not configured.' });
         }
- 
+
         const tag = `apk-${buildId}`;
         try {
             const releaseResponse = await github.get(`${API}/releases/tags/${tag}`, { timeout: 15000 });
@@ -842,19 +842,25 @@ app.get('/api/build-status/:buildId', async (req, res) => {
             const apk = assets.find(asset => asset.name.endsWith('.apk'));
             const aab = assets.find(asset => asset.name.endsWith('.aab'));
             if (apk) {
+                const requestedBuildType = String(req.query.buildType || 'apk').toLowerCase() === 'aab' ? 'aab' : 'apk';
+                const selectedAsset = requestedBuildType === 'aab' ? aab : apk;
+                if (requestedBuildType === 'aab' && !aab) {
+                    return res.json({ success: true, status: 'building', message: 'APK is published; waiting for the AAB asset.', currentStep: 'Publishing AAB...' });
+                }
                 return res.json({
                     success: true,
                     status: 'completed',
-                    downloadUrl: aab ? aab.browser_download_url : apk.browser_download_url,
+                    buildType: requestedBuildType,
+                    downloadUrl: selectedAsset.browser_download_url,
                     apkDownloadUrl: apk.browser_download_url,
                     aabDownloadUrl: aab ? aab.browser_download_url : null,
-                    fileName: aab ? aab.name : apk.name
+                    fileName: selectedAsset.name
                 });
             }
         } catch (error) {
             if (error.response?.status !== 404) throw error;
         }
- 
+
         const runsResponse = await github.get(`${API}/actions/runs`, {
             params: { per_page: 100 },
             timeout: 15000
@@ -872,7 +878,7 @@ app.get('/api/build-status/:buildId', async (req, res) => {
                 message: 'Your APK build is being prepared.'
             });
         }
- 
+
         // Report active step progress when building
         if (run.status !== 'completed') {
             let currentStep = '';
@@ -887,7 +893,7 @@ app.get('/api/build-status/:buildId', async (req, res) => {
                     currentStep = `${activeJob.name ? activeJob.name + ' → ' : ''}${runningStep.name}`;
                 }
             } catch (_) {}
- 
+
             return res.json({
                 success: true,
                 status: run.status === 'queued' ? 'queued' : 'building',
@@ -897,7 +903,7 @@ app.get('/api/build-status/:buildId', async (req, res) => {
                 runUrl: run.html_url
             });
         }
- 
+
         if (run.conclusion === 'success') {
             // Release creation can lag a few seconds after the workflow completes.
             return res.json({
@@ -909,7 +915,7 @@ app.get('/api/build-status/:buildId', async (req, res) => {
                 runUrl: run.html_url
             });
         }
- 
+
         const workflowName = run.name || 'Build Real APK';
         const conclusion = run.conclusion || 'failure';
         let jobName = '';
@@ -919,7 +925,7 @@ app.get('/api/build-status/:buildId', async (req, res) => {
         let errorDetails = '';
         let possibleCause = '';
         let logsAvailable = false;
- 
+
         try {
             const jobsResponse = await github.get(`${API}/actions/runs/${run.id}/jobs`, {
                 params: { per_page: 100 },
@@ -932,7 +938,7 @@ app.get('/api/build-status/:buildId', async (req, res) => {
                 job.conclusion === 'timed_out'
             );
             const targetJob = failedJobs[0] || jobs[0];
- 
+
             if (targetJob) {
                 jobName = targetJob.name || '';
                 failedSteps = (targetJob.steps || [])
@@ -942,7 +948,7 @@ app.get('/api/build-status/:buildId', async (req, res) => {
                         step.conclusion === 'timed_out'
                     )
                     .map(step => step.name || 'Unnamed step');
- 
+
                 try {
                     const logResponse = await github.get(`${API}/actions/jobs/${targetJob.id}/logs`, {
                         responseType: 'arraybuffer',
@@ -972,7 +978,7 @@ app.get('/api/build-status/:buildId', async (req, res) => {
             errorMessage = `Could not retrieve failed GitHub Actions job details (${statusHint}).`;
             errorDetails = errorMessage;
         }
- 
+
         if (!errorMessage) {
             errorMessage = conclusion === 'cancelled'
                 ? 'The GitHub Actions workflow was cancelled before completion.'
@@ -980,7 +986,7 @@ app.get('/api/build-status/:buildId', async (req, res) => {
                     ? 'The GitHub Actions build exceeded the maximum allowed execution time.'
                     : 'GitHub Actions reported a failed workflow, but no specific error line was found in the logs.';
         }
- 
+
         return res.json({
             success: true,
             status: 'failed',
@@ -1014,32 +1020,32 @@ app.get('/api/build-status/:buildId', async (req, res) => {
         });
     }
 });
- 
+
 // ============================================================
 // GROQ CHAT ENDPOINT
 // EXISTING SERVER-KEY ENDPOINT PRESERVED
 // ============================================================
- 
+
 app.post('/api/ai-chat', async (req, res) => {
     try {
         const GROQ_API_KEY = process.env.GROQ_API_KEY;
- 
+
         if (!GROQ_API_KEY) {
             return res.status(500).json({
                 error: 'GROQ_API_KEY is not configured on server.',
                 provider: 'groq'
             });
         }
- 
+
         const { messages } = req.body || {};
- 
+
         if (!Array.isArray(messages) || messages.length === 0) {
             return res.status(400).json({
                 error: 'Messages are required.',
                 provider: 'groq'
             });
         }
- 
+
         const response = await axios.post(
             'https://api.groq.com/openai/v1/chat/completions',
             {
@@ -1056,19 +1062,19 @@ app.post('/api/ai-chat', async (req, res) => {
                 timeout: 120000
             }
         );
- 
+
         return res.json({
             ...response.data,
             provider: 'groq',
             fallback: false
         });
- 
+
     } catch (error) {
         console.error(
             'GROQ AI ERROR:',
             error.response?.data || error.message
         );
- 
+
         return res.status(error.response?.status || 500).json({
             error:
                 error.response?.data?.error?.message ||
@@ -1079,42 +1085,42 @@ app.post('/api/ai-chat', async (req, res) => {
         });
     }
 });
- 
+
 // ============================================================
 // OPENAI CHAT ENDPOINT
 // EXISTING SERVER-KEY ENDPOINT PRESERVED
 // ============================================================
- 
+
 app.post('/api/openai-chat', async (req, res) => {
     try {
         const OPENAI_API_KEY = process.env.OPENAI_API_KEY;
         const OPENAI_MODEL = (
             process.env.OPENAI_MODEL || 'gpt-6-luna'
         ).trim();
- 
+
         if (!OPENAI_API_KEY) {
             return res.status(500).json({
                 error: 'OPENAI_API_KEY is not configured on server.',
                 provider: 'openai'
             });
         }
- 
+
         const { messages } = req.body || {};
- 
+
         if (!Array.isArray(messages) || messages.length === 0) {
             return res.status(400).json({
                 error: 'Messages are required.',
                 provider: 'openai'
             });
         }
- 
+
         if (messages.length > 40) {
             return res.status(400).json({
                 error: 'Too many messages. Maximum 40 messages allowed.',
                 provider: 'openai'
             });
         }
- 
+
         for (const message of messages) {
             if (
                 !message ||
@@ -1126,7 +1132,7 @@ app.post('/api/openai-chat', async (req, res) => {
                     provider: 'openai'
                 });
             }
- 
+
             if (message.content.length > 30000) {
                 return res.status(400).json({
                     error: 'A message is too large.',
@@ -1134,9 +1140,9 @@ app.post('/api/openai-chat', async (req, res) => {
                 });
             }
         }
- 
+
         console.log(`[OpenAI] Sending request using ${OPENAI_MODEL}`);
- 
+
         const response = await axios.post(
             'https://api.openai.com/v1/chat/completions',
             {
@@ -1152,38 +1158,38 @@ app.post('/api/openai-chat', async (req, res) => {
                 timeout: 120000
             }
         );
- 
+
         const answer = response.data?.choices?.[0]?.message?.content;
- 
+
         if (!answer) {
             console.error('[OpenAI] Empty response:', response.data);
- 
+
             return res.status(502).json({
                 error: 'OpenAI returned an empty response.',
                 provider: 'openai'
             });
         }
- 
+
         console.log('[OpenAI] Request successful.');
- 
+
         return res.json({
             ...response.data,
             provider: 'openai',
             fallback: false
         });
- 
+
     } catch (error) {
         const apiError =
             error.response?.data?.error?.message ||
             error.response?.data?.message ||
             error.message ||
             'OpenAI request failed.';
- 
+
         console.error(
             '[OpenAI AI ERROR]:',
             error.response?.data || error.message
         );
- 
+
         return res.status(error.response?.status || 500).json({
             error: apiError,
             provider: 'openai',
@@ -1191,23 +1197,23 @@ app.post('/api/openai-chat', async (req, res) => {
         });
     }
 });
- 
+
 // ============================================================
 // GEMINI CHAT ENDPOINT WITH GROQ FALLBACK
 // EXISTING SERVER-KEY ENDPOINT PRESERVED
 // ============================================================
- 
+
 app.post('/api/gemini-chat', async (req, res) => {
     const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
- 
+
     try {
         const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
         const GROQ_API_KEY = process.env.GROQ_API_KEY;
- 
+
         const GEMINI_MODEL = (
             process.env.GEMINI_MODEL || 'gemini-3.8-flash'
         ).trim().replace(/^models\//, '');
- 
+
         if (!GEMINI_API_KEY) {
             return res.status(500).json({
                 error: 'GEMINI_API_KEY is not configured on server.',
@@ -1215,26 +1221,26 @@ app.post('/api/gemini-chat', async (req, res) => {
                 fallback: false
             });
         }
- 
+
         const { messages } = req.body || {};
- 
+
         if (!Array.isArray(messages) || messages.length === 0) {
             return res.status(400).json({
                 error: 'Messages are required.',
                 provider: 'gemini'
             });
         }
- 
+
         if (messages.length > 40) {
             return res.status(400).json({
                 error: 'Too many messages. Maximum 40 messages allowed.',
                 provider: 'gemini'
             });
         }
- 
+
         const systemMessages = [];
         const input = [];
- 
+
         for (const message of messages) {
             if (
                 !message ||
@@ -1246,14 +1252,14 @@ app.post('/api/gemini-chat', async (req, res) => {
                     provider: 'gemini'
                 });
             }
- 
+
             if (message.content.length > 30000) {
                 return res.status(400).json({
                     error: 'A message is too large.',
                     provider: 'gemini'
                 });
             }
- 
+
             if (
                 message.role === 'system' ||
                 message.role === 'developer'
@@ -1261,7 +1267,7 @@ app.post('/api/gemini-chat', async (req, res) => {
                 systemMessages.push(message.content);
                 continue;
             }
- 
+
             input.push({
                 type: message.role === 'assistant' ? 'model_output' : 'user_input',
                 content: [{
@@ -1270,29 +1276,29 @@ app.post('/api/gemini-chat', async (req, res) => {
                 }]
             });
         }
- 
+
         if (input.length === 0) {
             return res.status(400).json({
                 error: 'At least one user or assistant message is required.',
                 provider: 'gemini'
             });
         }
- 
+
         const requestBody = {
             model: GEMINI_MODEL,
             input,
             store: false
         };
- 
+
         if (systemMessages.length > 0) {
             requestBody.system_instruction = systemMessages.join('\n\n');
         }
- 
+
         function extractGeminiText(data) {
             const responseSteps = Array.isArray(data.steps)
                 ? data.steps
                 : [];
- 
+
             const answerFromSteps = responseSteps
                 .filter(step => step.type === 'model_output')
                 .flatMap(step =>
@@ -1304,25 +1310,25 @@ app.post('/api/gemini-chat', async (req, res) => {
                 )
                 .map(part => part.text)
                 .join('');
- 
+
             return (
                 (typeof data.output_text === 'string'
                     ? data.output_text
                     : '') || answerFromSteps
             );
         }
- 
+
         let geminiResponse = null;
         let geminiError = null;
- 
+
         const retryDelays = [2000, 4000, 8000];
- 
+
         for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
             try {
                 console.log(
                     `[Gemini] Request attempt ${attempt + 1}/${retryDelays.length + 1}`
                 );
- 
+
                 geminiResponse = await axios.post(
                     'https://generativelanguage.googleapis.com/v1beta/interactions',
                     requestBody,
@@ -1334,57 +1340,57 @@ app.post('/api/gemini-chat', async (req, res) => {
                         timeout: 120000
                     }
                 );
- 
+
                 geminiError = null;
                 break;
- 
+
             } catch (error) {
                 geminiError = error;
- 
+
                 const status = error.response?.status;
- 
+
                 const temporaryError =
                     !error.response ||
                     [408, 429, 500, 502, 503, 504].includes(status);
- 
+
                 console.error(
                     `[Gemini] Attempt ${attempt + 1} failed:`,
                     error.response?.data || error.message
                 );
- 
+
                 if (
                     !temporaryError ||
                     attempt >= retryDelays.length
                 ) {
                     break;
                 }
- 
+
                 const delay = retryDelays[attempt];
- 
+
                 console.log(
                     `[Gemini] Retrying after ${delay / 1000} seconds...`
                 );
- 
+
                 await sleep(delay);
             }
         }
- 
+
         if (geminiResponse) {
             const answer = extractGeminiText(geminiResponse.data);
- 
+
             if (!answer) {
                 console.error(
                     'GEMINI EMPTY RESPONSE:',
                     geminiResponse.data
                 );
- 
+
                 return res.status(502).json({
                     error: 'Gemini returned an empty response.',
                     provider: 'gemini',
                     fallback: false
                 });
             }
- 
+
             return res.json({
                 id: geminiResponse.data.id || 'gemini-response',
                 object: 'chat.completion',
@@ -1409,14 +1415,14 @@ app.post('/api/gemini-chat', async (req, res) => {
                 }
             });
         }
- 
+
         console.error(
             '[Gemini] All retry attempts failed. Trying Groq fallback.'
         );
- 
+
         if (!GROQ_API_KEY) {
             const status = geminiError?.response?.status || 503;
- 
+
             return res.status(status).json({
                 error:
                     geminiError?.response?.data?.error?.message ||
@@ -1426,10 +1432,10 @@ app.post('/api/gemini-chat', async (req, res) => {
                 fallback: false
             });
         }
- 
+
         try {
             console.log('[Groq] Starting automatic fallback.');
- 
+
             const groqResponse = await axios.post(
                 'https://api.groq.com/openai/v1/chat/completions',
                 {
@@ -1446,16 +1452,16 @@ app.post('/api/gemini-chat', async (req, res) => {
                     timeout: 120000
                 }
             );
- 
+
             const groqAnswer =
                 groqResponse.data?.choices?.[0]?.message?.content;
- 
+
             if (!groqAnswer) {
                 throw new Error('Groq returned an empty response.');
             }
- 
+
             console.log('[Groq] Fallback successful.');
- 
+
             return res.json({
                 id: groqResponse.data.id || 'groq-fallback-response',
                 object: 'chat.completion',
@@ -1473,13 +1479,13 @@ app.post('/api/gemini-chat', async (req, res) => {
                 }],
                 usage: groqResponse.data.usage || {}
             });
- 
+
         } catch (groqError) {
             console.error(
                 '[Groq Fallback ERROR]:',
                 groqError.response?.data || groqError.message
             );
- 
+
             return res.status(502).json({
                 error: 'Gemini is unavailable and Groq fallback also failed.',
                 gemini_error:
@@ -1494,13 +1500,13 @@ app.post('/api/gemini-chat', async (req, res) => {
                 fallback: false
             });
         }
- 
+
     } catch (error) {
         console.error(
             'GEMINI AI ERROR:',
             error.response?.data || error.message
         );
- 
+
         return res.status(error.response?.status || 500).json({
             error:
                 error.response?.data?.error?.message ||
@@ -1512,11 +1518,11 @@ app.post('/api/gemini-chat', async (req, res) => {
         });
     }
 });
- 
+
 // ============================================================
 // MULTI-PROVIDER BYOK SYSTEM
 // ============================================================
- 
+
 const BYOK_PROVIDERS = {
     openai: {
         label: 'OpenAI',
@@ -1528,7 +1534,7 @@ const BYOK_PROVIDERS = {
         ],
         defaultModel: 'gpt-5.4-mini'
     },
- 
+
     groq: {
         label: 'Groq',
         endpoint: 'https://api.groq.com/openai/v1/chat/completions',
@@ -1539,7 +1545,7 @@ const BYOK_PROVIDERS = {
         ],
         defaultModel: 'openai/gpt-oss-120b'
     },
- 
+
     gemini: {
         label: 'Google Gemini',
         endpoint: 'https://generativelanguage.googleapis.com/v1beta/models/',
@@ -1549,7 +1555,7 @@ const BYOK_PROVIDERS = {
         ],
         defaultModel: 'gemini-2.5-flash'
     },
- 
+
     deepseek: {
         label: 'DeepSeek',
         endpoint: 'https://api.deepseek.com/chat/completions',
@@ -1560,7 +1566,7 @@ const BYOK_PROVIDERS = {
         defaultModel: 'deepseek-flash'
     }
 };
- 
+
 function byokValidateKey(apiKey) {
     if (
         typeof apiKey !== 'string' ||
@@ -1570,19 +1576,19 @@ function byokValidateKey(apiKey) {
     ) {
         throw new Error('A valid API key is required.');
     }
- 
+
     return apiKey.trim();
 }
- 
+
 function byokNormalizeMessages(messages) {
     if (!Array.isArray(messages) || messages.length === 0) {
         throw new Error('Messages are required.');
     }
- 
+
     if (messages.length > 40) {
         throw new Error('Maximum 40 messages are allowed.');
     }
- 
+
     return messages.map(message => {
         if (
             !message ||
@@ -1591,22 +1597,22 @@ function byokNormalizeMessages(messages) {
         ) {
             throw new Error('Invalid message format.');
         }
- 
+
         if (message.content.length > 30000) {
             throw new Error('A message is too large.');
         }
- 
+
         return {
             role: message.role,
             content: message.content
         };
     });
 }
- 
+
 function byokBuildGeminiBody(messages, maxTokens, temperature) {
     const systemMessages = [];
     const contents = [];
- 
+
     for (const message of messages) {
         if (
             message.role === 'system' ||
@@ -1615,13 +1621,13 @@ function byokBuildGeminiBody(messages, maxTokens, temperature) {
             systemMessages.push(message.content);
             continue;
         }
- 
+
         contents.push({
             role: message.role === 'assistant' ? 'model' : 'user',
             parts: [{ text: message.content }]
         });
     }
- 
+
     const body = {
         contents,
         generationConfig: {
@@ -1629,26 +1635,26 @@ function byokBuildGeminiBody(messages, maxTokens, temperature) {
             temperature: temperature ?? 0.7
         }
     };
- 
+
     if (systemMessages.length) {
         body.systemInstruction = {
             parts: [{ text: systemMessages.join('\n\n') }]
         };
     }
- 
+
     return body;
 }
- 
+
 async function byokCallProvider(providerKey, apiKey, model, messages, options = {}) {
     const provider = BYOK_PROVIDERS[providerKey];
- 
+
     if (!provider) {
         throw new Error('Unsupported AI provider.');
     }
- 
+
     const key = byokValidateKey(apiKey);
     const selectedModel = String(model || provider.defaultModel).trim();
- 
+
     if (
         !selectedModel ||
         selectedModel.length > 150 ||
@@ -1656,60 +1662,60 @@ async function byokCallProvider(providerKey, apiKey, model, messages, options = 
     ) {
         throw new Error('Invalid model name.');
     }
- 
+
     const maxTokens = Math.min(
         Math.max(Number(options.maxTokens) || 4096, 1),
         16384
     );
- 
+
     const temperature =
         typeof options.temperature === 'number'
             ? Math.max(0, Math.min(2, options.temperature))
             : 0.7;
- 
+
     let url;
     let body;
     let headers;
- 
+
     if (providerKey === 'gemini') {
         url = `${provider.endpoint}${encodeURIComponent(selectedModel)}:generateContent`;
- 
+
         body = byokBuildGeminiBody(
             messages,
             maxTokens,
             temperature
         );
- 
+
         headers = {
             'Content-Type': 'application/json',
             'x-goog-api-key': key
         };
- 
+
     } else {
         url = provider.endpoint;
- 
+
         body = {
             model: selectedModel,
             messages,
             max_tokens: maxTokens,
             temperature
         };
- 
+
         if (providerKey === 'openai') {
             delete body.max_tokens;
             body.max_completion_tokens = maxTokens;
         }
- 
+
         if (providerKey === 'deepseek') {
             body.stream = false;
         }
- 
+
         headers = {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${key}`
         };
     }
- 
+
     const response = await axios.post(
         url,
         body,
@@ -1718,25 +1724,25 @@ async function byokCallProvider(providerKey, apiKey, model, messages, options = 
             timeout: 120000
         }
     );
- 
+
     let content = '';
     let usage = response.data?.usage || null;
- 
+
     if (providerKey === 'gemini') {
         content = response.data?.candidates?.[0]?.content?.parts
             ?.map(part => part.text || '')
             .join('') || '';
- 
+
         usage = response.data?.usageMetadata || null;
     } else {
         content =
             response.data?.choices?.[0]?.message?.content || '';
     }
- 
+
     if (typeof content !== 'string' || !content.trim()) {
         throw new Error(`${provider.label} returned an empty response.`);
     }
- 
+
     return {
         content,
         provider: providerKey,
@@ -1746,22 +1752,22 @@ async function byokCallProvider(providerKey, apiKey, model, messages, options = 
         usage
     };
 }
- 
+
 function byokGetError(error, providerKey) {
     const status = error.response?.status || error.status || 502;
- 
+
     const provider = BYOK_PROVIDERS[providerKey];
     const label = provider?.label || providerKey;
- 
+
     const original =
         error.response?.data?.error?.message ||
         error.response?.data?.error?.status ||
         error.response?.data?.message ||
         error.message ||
         'AI request failed.';
- 
+
     let message = String(original);
- 
+
     if (status === 401) {
         message = `Invalid ${label} API key. Please check your key.`;
     } else if (status === 403) {
@@ -1775,17 +1781,17 @@ function byokGetError(error, providerKey) {
     } else if (status === 408) {
         message = `${label} request timed out.`;
     }
- 
+
     return { status, message };
 }
- 
+
 // ============================================================
 // BYOK CHAT ENDPOINT
 // ============================================================
- 
+
 app.post('/api/ai/providers/:provider/chat', async (req, res) => {
     const providerKey = String(req.params.provider || '').toLowerCase();
- 
+
     try {
         if (!BYOK_PROVIDERS[providerKey]) {
             return res.status(400).json({
@@ -1794,7 +1800,7 @@ app.post('/api/ai/providers/:provider/chat', async (req, res) => {
                 provider: providerKey
             });
         }
- 
+
         const {
             apiKey,
             model,
@@ -1802,9 +1808,9 @@ app.post('/api/ai/providers/:provider/chat', async (req, res) => {
             temperature,
             maxTokens
         } = req.body || {};
- 
+
         const normalized = byokNormalizeMessages(messages);
- 
+
         const result = await byokCallProvider(
             providerKey,
             apiKey,
@@ -1812,7 +1818,7 @@ app.post('/api/ai/providers/:provider/chat', async (req, res) => {
             normalized,
             { temperature, maxTokens }
         );
- 
+
         return res.json({
             success: true,
             provider: result.provider,
@@ -1822,16 +1828,16 @@ app.post('/api/ai/providers/:provider/chat', async (req, res) => {
             fallback: false,
             billing: 'user_api_key'
         });
- 
+
     } catch (error) {
         const result = byokGetError(error, providerKey);
- 
+
         console.error('[BYOK CHAT ERROR]', {
             provider: providerKey,
             status: result.status,
             message: result.message.slice(0, 500)
         });
- 
+
         return res.status(result.status).json({
             success: false,
             error: result.message,
@@ -1841,14 +1847,14 @@ app.post('/api/ai/providers/:provider/chat', async (req, res) => {
         });
     }
 });
- 
+
 // ============================================================
 // BYOK API KEY + MODEL TEST ENDPOINT
 // ============================================================
- 
+
 app.post('/api/ai/providers/:provider/test', async (req, res) => {
     const providerKey = String(req.params.provider || '').toLowerCase();
- 
+
     try {
         if (!BYOK_PROVIDERS[providerKey]) {
             return res.status(400).json({
@@ -1856,10 +1862,10 @@ app.post('/api/ai/providers/:provider/test', async (req, res) => {
                 error: 'Unsupported AI provider.'
             });
         }
- 
+
         const { apiKey, model } = req.body || {};
         const provider = BYOK_PROVIDERS[providerKey];
- 
+
         const result = await byokCallProvider(
             providerKey,
             apiKey,
@@ -1873,23 +1879,23 @@ app.post('/api/ai/providers/:provider/test', async (req, res) => {
                 maxTokens: 16
             }
         );
- 
+
         return res.json({
             success: true,
             message: 'API connection successful.',
             provider: providerKey,
             model: result.model
         });
- 
+
     } catch (error) {
         const result = byokGetError(error, providerKey);
- 
+
         console.error('[BYOK TEST ERROR]', {
             provider: providerKey,
             status: result.status,
             message: result.message.slice(0, 500)
         });
- 
+
         return res.status(result.status).json({
             success: false,
             error: result.message,
@@ -1897,16 +1903,16 @@ app.post('/api/ai/providers/:provider/test', async (req, res) => {
         });
     }
 });
- 
+
 // ============================================================
 // LIVE PROVIDER MODELS API
 // GET /api/ai/providers/:provider/models
 // API KEY IS SENT IN REQUEST BODY
 // ============================================================
- 
+
 app.post('/api/ai/providers/:provider/models', async (req, res) => {
     const providerKey = String(req.params.provider || '').toLowerCase();
- 
+
     try {
         if (!BYOK_PROVIDERS[providerKey]) {
             return res.status(400).json({
@@ -1914,11 +1920,11 @@ app.post('/api/ai/providers/:provider/models', async (req, res) => {
                 error: 'Unsupported AI provider.'
             });
         }
- 
+
         const apiKey = byokValidateKey(req.body?.apiKey);
- 
+
         let models = [];
- 
+
         if (providerKey === 'openai') {
             const response = await axios.get(
                 'https://api.openai.com/v1/models',
@@ -1929,7 +1935,7 @@ app.post('/api/ai/providers/:provider/models', async (req, res) => {
                     timeout: 30000
                 }
             );
- 
+
             models = (response.data?.data || [])
                 .filter(item => item.id)
                 .map(item => ({
@@ -1937,7 +1943,7 @@ app.post('/api/ai/providers/:provider/models', async (req, res) => {
                     name: item.id
                 }))
                 .sort((a, b) => a.id.localeCompare(b.id));
- 
+
         } else if (providerKey === 'groq') {
             const response = await axios.get(
                 'https://api.groq.com/openai/v1/models',
@@ -1948,7 +1954,7 @@ app.post('/api/ai/providers/:provider/models', async (req, res) => {
                     timeout: 30000
                 }
             );
- 
+
             models = (response.data?.data || [])
                 .filter(item => item.id)
                 .map(item => ({
@@ -1956,7 +1962,7 @@ app.post('/api/ai/providers/:provider/models', async (req, res) => {
                     name: item.id
                 }))
                 .sort((a, b) => a.id.localeCompare(b.id));
- 
+
         } else if (providerKey === 'gemini') {
             const response = await axios.get(
                 'https://generativelanguage.googleapis.com/v1beta/models',
@@ -1970,7 +1976,7 @@ app.post('/api/ai/providers/:provider/models', async (req, res) => {
                     timeout: 30000
                 }
             );
- 
+
             models = (response.data?.models || [])
                 .filter(item =>
                     item.name &&
@@ -1985,7 +1991,7 @@ app.post('/api/ai/providers/:provider/models', async (req, res) => {
                     description: item.description || ''
                 }))
                 .sort((a, b) => a.id.localeCompare(b.id));
- 
+
         } else if (providerKey === 'deepseek') {
             const response = await axios.get(
                 'https://api.deepseek.com/models',
@@ -1996,7 +2002,7 @@ app.post('/api/ai/providers/:provider/models', async (req, res) => {
                     timeout: 30000
                 }
             );
- 
+
             models = (response.data?.data || [])
                 .filter(item => item.id)
                 .map(item => ({
@@ -2005,23 +2011,23 @@ app.post('/api/ai/providers/:provider/models', async (req, res) => {
                 }))
                 .sort((a, b) => a.id.localeCompare(b.id));
         }
- 
+
         return res.json({
             success: true,
             provider: providerKey,
             count: models.length,
             models
         });
- 
+
     } catch (error) {
         const result = byokGetError(error, providerKey);
- 
+
         console.error('[LIVE MODELS ERROR]', {
             provider: providerKey,
             status: result.status,
             message: result.message.slice(0, 500)
         });
- 
+
         return res.status(result.status).json({
             success: false,
             provider: providerKey,
@@ -2030,12 +2036,12 @@ app.post('/api/ai/providers/:provider/models', async (req, res) => {
         });
     }
 });
- 
+
 // ============================================================
 // PROVIDER + MODEL LIST
 // GET /api/ai/providers
 // ============================================================
- 
+
 app.get('/api/ai/providers', (req, res) => {
     const providers = Object.entries(BYOK_PROVIDERS).map(([id, provider]) => ({
         id,
@@ -2043,36 +2049,36 @@ app.get('/api/ai/providers', (req, res) => {
         models: provider.models,
         defaultModel: provider.defaultModel
     }));
- 
+
     return res.json({
         success: true,
         providers
     });
 });
- 
+
 // ============================================================
 // AI CODING AGENT
 // ============================================================
- 
+
 const AGENT_MAX_STEPS = 5;
 const AGENT_MAX_FILES = 200;
 const AGENT_MAX_FILE_SIZE = 2 * 1024 * 1024;
 const AGENT_MAX_TOTAL_SIZE = 10 * 1024 * 1024;
- 
+
 // ------------------------------------------------------------
 // SAFE FILE PATH
 // ------------------------------------------------------------
- 
+
 function agentSafePath(filePath) {
     if (typeof filePath !== 'string' || !filePath.trim()) {
         throw new Error('Invalid file path.');
     }
- 
+
     let normalized = filePath
         .replace(/\\/g, '/')
         .replace(/^\/+/, '')
         .trim();
- 
+
     if (
         normalized.includes('\0') ||
         normalized.split('/').some(part => part === '..') ||
@@ -2080,46 +2086,46 @@ function agentSafePath(filePath) {
     ) {
         throw new Error('Unsafe file path rejected.');
     }
- 
+
     normalized = normalized.replace(/\/+/g, '/');
- 
+
     if (!normalized || normalized === '.') {
         throw new Error('Invalid file path.');
     }
- 
+
     return normalized;
 }
- 
+
 // ------------------------------------------------------------
 // NORMALIZE PROJECT FILES
 // ------------------------------------------------------------
- 
+
 function agentPrepareFiles(inputFiles) {
     const result = {};
- 
+
     if (!inputFiles) {
         return result;
     }
- 
+
     if (Array.isArray(inputFiles)) {
         for (const file of inputFiles) {
             if (!file || typeof file !== 'object') continue;
- 
+
             const filePath = agentSafePath(
                 file.path || file.name || file.filename
             );
- 
+
             const content =
                 typeof file.content === 'string'
                     ? file.content
                     : '';
- 
+
             result[filePath] = content;
         }
     } else if (typeof inputFiles === 'object') {
         for (const [filePath, content] of Object.entries(inputFiles)) {
             const safePath = agentSafePath(filePath);
- 
+
             if (typeof content === 'string') {
                 result[safePath] = content;
             } else if (
@@ -2133,49 +2139,49 @@ function agentPrepareFiles(inputFiles) {
     } else {
         throw new Error('Project files must be an object or array.');
     }
- 
+
     const entries = Object.entries(result);
- 
+
     if (entries.length > AGENT_MAX_FILES) {
         throw new Error(
             `Maximum ${AGENT_MAX_FILES} project files are allowed.`
         );
     }
- 
+
     let totalSize = 0;
- 
+
     for (const [filePath, content] of entries) {
         const size = Buffer.byteLength(content, 'utf8');
- 
+
         if (size > AGENT_MAX_FILE_SIZE) {
             throw new Error(
                 `File is too large: ${filePath}`
             );
         }
- 
+
         totalSize += size;
     }
- 
+
     if (totalSize > AGENT_MAX_TOTAL_SIZE) {
         throw new Error('Total project file size is too large.');
     }
- 
+
     return result;
 }
- 
+
 // ------------------------------------------------------------
 // CONVERT FLAT FILES TO NESTED OBJECT
 // ------------------------------------------------------------
- 
+
 function agentNestedFiles(files) {
     const output = {};
- 
+
     for (const [filePath, content] of Object.entries(files || {})) {
         const safePath = agentSafePath(filePath);
         const parts = safePath.split('/');
- 
+
         let current = output;
- 
+
         for (let i = 0; i < parts.length - 1; i++) {
             if (
                 !current[parts[i]] ||
@@ -2183,54 +2189,54 @@ function agentNestedFiles(files) {
             ) {
                 current[parts[i]] = {};
             }
- 
+
             current = current[parts[i]];
         }
- 
+
         current[parts[parts.length - 1]] = content;
     }
- 
+
     return output;
 }
- 
+
 // ------------------------------------------------------------
 // PARSE AI JSON RESPONSE
 // ------------------------------------------------------------
- 
+
 function agentParseJSON(content) {
     if (typeof content !== 'string') {
         throw new Error('AI returned an empty response.');
     }
- 
+
     let cleaned = content.trim();
- 
+
     cleaned = cleaned
         .replace(/^```(?:json)?\s*/i, '')
         .replace(/\s*```$/i, '')
         .trim();
- 
+
     try {
         return JSON.parse(cleaned);
     } catch (error) {
         const firstBrace = cleaned.indexOf('{');
         const lastBrace = cleaned.lastIndexOf('}');
- 
+
         if (firstBrace !== -1 && lastBrace > firstBrace) {
             return JSON.parse(
                 cleaned.substring(firstBrace, lastBrace + 1)
             );
         }
- 
+
         throw new Error(
             'AI response JSON format mein nahi hai.'
         );
     }
 }
- 
+
 // ------------------------------------------------------------
 // VALIDATE USER API KEY
 // ------------------------------------------------------------
- 
+
 function agentValidateApiKey(provider, apiKey) {
     const allowedProviders = [
         'openai',
@@ -2238,11 +2244,11 @@ function agentValidateApiKey(provider, apiKey) {
         'gemini',
         'deepseek'
     ];
- 
+
     if (!allowedProviders.includes(provider)) {
         throw new Error('Unsupported AI provider.');
     }
- 
+
     if (
         typeof apiKey !== 'string' ||
         apiKey.trim().length < 10 ||
@@ -2250,14 +2256,14 @@ function agentValidateApiKey(provider, apiKey) {
     ) {
         throw new Error('Valid API key required.');
     }
- 
+
     return true;
 }
- 
+
 // ------------------------------------------------------------
 // CALL SELECTED AI PROVIDER
 // ------------------------------------------------------------
- 
+
 async function agentCallProvider(
     provider,
     apiKey,
@@ -2265,13 +2271,13 @@ async function agentCallProvider(
     messages
 ) {
     agentValidateApiKey(provider, apiKey);
- 
+
     if (!Array.isArray(messages) || messages.length === 0) {
         throw new Error('AI messages are required.');
     }
- 
+
     const timeout = 120000;
- 
+
     try {
         // OPENAI
         if (provider === 'openai') {
@@ -2290,10 +2296,10 @@ async function agentCallProvider(
                     }
                 }
             );
- 
+
             return response.data?.choices?.[0]?.message?.content || '';
         }
- 
+
         // GROQ
         if (provider === 'groq') {
             const response = await axios.post(
@@ -2311,10 +2317,10 @@ async function agentCallProvider(
                     }
                 }
             );
- 
+
             return response.data?.choices?.[0]?.message?.content || '';
         }
- 
+
         // DEEPSEEK
         if (provider === 'deepseek') {
             const response = await axios.post(
@@ -2332,21 +2338,21 @@ async function agentCallProvider(
                     }
                 }
             );
- 
+
             return response.data?.choices?.[0]?.message?.content || '';
         }
- 
+
         // GEMINI
         if (provider === 'gemini') {
             const selectedModel = (
                 model || 'gemini-2.5-flash'
             ).replace(/^models\//, '');
- 
+
             const systemMessages = messages
                 .filter(message => message.role === 'system')
                 .map(message => message.content)
                 .join('\n\n');
- 
+
             const contents = messages
                 .filter(message =>
                     message.role !== 'system'
@@ -2362,7 +2368,7 @@ async function agentCallProvider(
                         }
                     ]
                 }));
- 
+
             const response = await axios.post(
                 `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(selectedModel)}:generateContent`,
                 {
@@ -2385,7 +2391,7 @@ async function agentCallProvider(
                     }
                 }
             );
- 
+
             return (
                 response.data?.candidates?.[0]
                     ?.content?.parts
@@ -2393,105 +2399,105 @@ async function agentCallProvider(
                     .join('') || ''
             );
         }
- 
+
         throw new Error('Unsupported AI provider.');
- 
+
     } catch (error) {
         const providerMessage =
             error.response?.data?.error?.message ||
             error.response?.data?.error ||
             error.response?.data?.message ||
             error.message;
- 
+
         throw new Error(
             `${provider.toUpperCase()} API Error: ${String(providerMessage).slice(0, 1000)}`
         );
     }
 }
- 
+
 // ------------------------------------------------------------
 // EXECUTE AI FILE ACTIONS
 // ------------------------------------------------------------
- 
+
 function agentExecuteActions(files, actions) {
     const changedFiles = [];
     const deletedFiles = [];
     const results = [];
- 
+
     if (!Array.isArray(actions)) {
         throw new Error('AI actions must be an array.');
     }
- 
+
     if (actions.length > AGENT_MAX_STEPS) {
         throw new Error(
             `AI can perform maximum ${AGENT_MAX_STEPS} actions per request.`
         );
     }
- 
+
     for (const action of actions) {
         if (!action || typeof action !== 'object') {
             continue;
         }
- 
+
         const type = String(
             action.type || action.action || ''
         ).toLowerCase();
- 
+
         // LIST FILES
         if (type === 'list' || type === 'list_files') {
             results.push({
                 action: type,
                 files: Object.keys(files)
             });
- 
+
             continue;
         }
- 
+
         // READ FILE
         if (type === 'read' || type === 'read_file') {
             const filePath = agentSafePath(
                 action.path || action.file
             );
- 
+
             if (!Object.prototype.hasOwnProperty.call(files, filePath)) {
                 results.push({
                     action: type,
                     path: filePath,
                     error: 'File not found.'
                 });
- 
+
                 continue;
             }
- 
+
             results.push({
                 action: type,
                 path: filePath,
                 content: files[filePath]
             });
- 
+
             continue;
         }
- 
+
         // SEARCH PROJECT
         if (type === 'search' || type === 'search_files') {
             const query = String(
                 action.query || action.search || ''
             );
- 
+
             if (!query) {
                 results.push({
                     action: type,
                     error: 'Search query required.'
                 });
- 
+
                 continue;
             }
- 
+
             const matches = [];
- 
+
             for (const [filePath, content] of Object.entries(files)) {
                 const lines = content.split('\n');
- 
+
                 lines.forEach((line, index) => {
                     if (
                         line.toLowerCase().includes(query.toLowerCase())
@@ -2503,19 +2509,19 @@ function agentExecuteActions(files, actions) {
                         });
                     }
                 });
- 
+
                 if (matches.length >= 100) break;
             }
- 
+
             results.push({
                 action: type,
                 query,
                 matches
             });
- 
+
             continue;
         }
- 
+
         // CREATE OR UPDATE FILE
         if (
             type === 'write' ||
@@ -2526,61 +2532,61 @@ function agentExecuteActions(files, actions) {
             const filePath = agentSafePath(
                 action.path || action.file
             );
- 
+
             if (typeof action.content !== 'string') {
                 results.push({
                     action: type,
                     path: filePath,
                     error: 'File content must be a string.'
                 });
- 
+
                 continue;
             }
- 
+
             const newSize = Buffer.byteLength(
                 action.content,
                 'utf8'
             );
- 
+
             if (newSize > AGENT_MAX_FILE_SIZE) {
                 throw new Error(
                     `Generated file is too large: ${filePath}`
                 );
             }
- 
+
             const isNew = !Object.prototype.hasOwnProperty.call(
                 files,
                 filePath
             );
- 
+
             files[filePath] = action.content;
- 
+
             if (!changedFiles.includes(filePath)) {
                 changedFiles.push(filePath);
             }
- 
+
             results.push({
                 action: type,
                 path: filePath,
                 status: isNew ? 'created' : 'updated'
             });
- 
+
             continue;
         }
- 
+
         // DELETE FILE
         if (type === 'delete' || type === 'delete_file') {
             const filePath = agentSafePath(
                 action.path || action.file
             );
- 
+
             if (
                 Object.prototype.hasOwnProperty.call(files, filePath)
             ) {
                 delete files[filePath];
- 
+
                 deletedFiles.push(filePath);
- 
+
                 results.push({
                     action: type,
                     path: filePath,
@@ -2593,30 +2599,30 @@ function agentExecuteActions(files, actions) {
                     error: 'File not found.'
                 });
             }
- 
+
             continue;
         }
- 
+
         results.push({
             action: type || 'unknown',
             error: 'Unsupported action.'
         });
     }
- 
+
     const totalSize = Object.values(files).reduce(
         (total, content) =>
             total + Buffer.byteLength(content, 'utf8'),
         0
     );
- 
+
     if (Object.keys(files).length > AGENT_MAX_FILES) {
         throw new Error('Maximum project file count exceeded.');
     }
- 
+
     if (totalSize > AGENT_MAX_TOTAL_SIZE) {
         throw new Error('Total project size limit exceeded.');
     }
- 
+
     return {
         files,
         nestedFiles: agentNestedFiles(files),
@@ -2625,11 +2631,11 @@ function agentExecuteActions(files, actions) {
         results
     };
 }
- 
+
 // ------------------------------------------------------------
 // AI CODING AGENT ENDPOINT
 // ------------------------------------------------------------
- 
+
 app.post('/api/ai-agent', async (req, res) => {
     try {
         const {
@@ -2641,31 +2647,31 @@ app.post('/api/ai-agent', async (req, res) => {
             files: inputFiles,
             history
         } = req.body || {};
- 
+
         // Validate provider and user's own API key
         agentValidateApiKey(provider, apiKey);
- 
+
         const userPrompt = String(
             prompt || message || ''
         ).trim();
- 
+
         if (!userPrompt) {
             return res.status(400).json({
                 success: false,
                 error: 'Please enter your coding instruction.'
             });
         }
- 
+
         if (userPrompt.length > 30000) {
             return res.status(400).json({
                 success: false,
                 error: 'Prompt is too long.'
             });
         }
- 
+
         // Prepare project files
         const projectFiles = agentPrepareFiles(inputFiles);
- 
+
         // Limit conversation history
         const safeHistory = Array.isArray(history)
             ? history
@@ -2680,16 +2686,16 @@ app.post('/api/ai-agent', async (req, res) => {
                     content: item.content.slice(0, 12000)
                 }))
             : [];
- 
+
         const systemPrompt = `
 You are an expert AI Coding Agent working inside Web App Studio.
- 
+
 YOUR MAIN JOB:
 Understand the user's instruction, inspect the provided project files,
 and make the requested code changes.
- 
+
 IMPORTANT RULES:
- 
+
 1. Preserve existing code and project structure.
 2. Do not delete existing code unless the user explicitly asks.
 3. Do not rewrite an entire file when a small change is enough.
@@ -2707,21 +2713,21 @@ IMPORTANT RULES:
     of inventing project requirements.
 11. Do not create unnecessary files.
 12. Do not delete files unless the user clearly requested deletion.
- 
+
 AVAILABLE ACTIONS:
- 
+
 - list: List project files.
 - read: Read a project file.
 - search: Search text inside project files.
 - write: Create or update a project file.
 - delete: Delete a file only when explicitly requested.
- 
+
 RESPONSE FORMAT:
- 
+
 Return ONLY valid JSON. Do not use Markdown code fences.
- 
+
 Use this structure:
- 
+
 {
   "message": "Explain what you did or answer the user.",
   "actions": [
@@ -2736,21 +2742,21 @@ Use this structure:
     }
   ]
 }
- 
+
 If no file changes are required, return an empty actions array.
- 
+
 Maximum ${AGENT_MAX_STEPS} actions in one response.
- 
+
 The project files supplied by the user are the source of truth.
 Do not assume files or code exist unless they are provided.
 `;
- 
+
         const fileContext = JSON.stringify(
             projectFiles,
             null,
             2
         );
- 
+
         const messages = [
             {
                 role: 'system',
@@ -2764,7 +2770,7 @@ Do not assume files or code exist unless they are provided.
                     `USER INSTRUCTION:\n${userPrompt}`
             }
         ];
- 
+
         // Call only the provider and API key selected by the user
         const aiResponse = await agentCallProvider(
             provider,
@@ -2772,24 +2778,24 @@ Do not assume files or code exist unless they are provided.
             model,
             messages
         );
- 
+
         const parsed = agentParseJSON(aiResponse);
- 
+
         const agentMessage =
             typeof parsed.message === 'string'
                 ? parsed.message
                 : 'AI Coding Agent completed the request.';
- 
+
         const actions = Array.isArray(parsed.actions)
             ? parsed.actions
             : [];
- 
+
         // Apply the requested file actions
         const execution = agentExecuteActions(
             projectFiles,
             actions
         );
- 
+
         return res.json({
             success: true,
             provider,
@@ -2801,22 +2807,22 @@ Do not assume files or code exist unless they are provided.
             deletedFiles: execution.deletedFiles,
             results: execution.results
         });
- 
+
     } catch (error) {
         console.error(
             'AI Coding Agent Error:',
             error.message
         );
- 
+
         return res.status(500).json({
             success: false,
             error: error.message || 'AI Coding Agent request failed.'
         });
     }
 });
- 
+
 // ============================================================
 // FINAL EXPORT
 // ============================================================
- 
+
 module.exports = app;
