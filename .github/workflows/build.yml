@@ -3329,7 +3329,7 @@ jobs:
           AAB_VAULT_MASTER_KEY: ${{ secrets.AAB_VAULT_MASTER_KEY }}
         run: |
           python3 - <<'PY'
-          import base64, json, os, urllib.request
+          import base64, json, os, re, urllib.request
           from pathlib import Path
           from cryptography.hazmat.primitives.ciphers.aead import AESGCM
           payload = json.loads(os.environ.get("SIGNING_JSON", "null") or "null")
