@@ -141,11 +141,19 @@ jobs:
           if not (project_dir / "index.html").is_file():
               raise SystemExit("ERROR: ZIP extraction did not produce project/index.html.")
 
+          detected_icon_path = config.get("iconPath")
+          if not detected_icon_path:
+              for candidate_name in ("app-icon.png", "app-icon.jpg", "app-icon.jpeg", "app-icon.webp"):
+                  if (project_dir / candidate_name).is_file():
+                      detected_icon_path = candidate_name
+                      print("Custom icon inferred from uploaded project ZIP:", candidate_name)
+                      break
+
           build_config = {
               "buildId": build_id,
               "appName": str(config.get("appName") or "App")[:60],
               "packageName": config.get("packageName") or "com.example.app",
-              "iconPath": config.get("iconPath")
+              "iconPath": detected_icon_path
           }
 
           (source_dir / "build-config.json").write_text(
@@ -399,7 +407,7 @@ jobs:
               "vibration": [r"navigator\s*\.\s*vibrate", r"AndroidVibration\s*\.", r"AndroidScreen\s*\.\s*vibrate"],
               "gallery": [r"<input[^>]+type=[\"']file", r"AndroidGallery\s*\.", r"AndroidScreen\s*\.\s*pickFile"],
               "share": [r"AndroidScreen\s*\.\s*share", r"navigator\s*\.\s*share"],
-              "downloads": [r"AndroidScreen\s*\.\s*download", r"AndroidDownloads\s*\."],
+              "downloads": [r"AndroidScreen\s*\.\s*download(?:Blob)?", r"AndroidDownloads\s*\."],
           }
           detected_features = []
           for feature, patterns in feature_patterns.items():
@@ -447,6 +455,12 @@ jobs:
                   "android.permission.POST_NOTIFICATIONS"
               )
               print("Added Android permission: POST_NOTIFICATIONS")
+
+          if "downloads" in detected_features:
+              legacy_download_permission = ET.SubElement(manifest, "uses-permission")
+              legacy_download_permission.set(f"{{{android_ns}}}name", "android.permission.WRITE_EXTERNAL_STORAGE")
+              legacy_download_permission.set(f"{{{android_ns}}}maxSdkVersion", "28")
+              print("Added legacy WRITE_EXTERNAL_STORAGE permission only for Android 9 and below; Android 10+ uses scoped MediaStore downloads.")
 
           native_permissions = {
               "camera": ["android.permission.CAMERA"],
@@ -523,12 +537,20 @@ jobs:
                       "ERROR: Icon path is outside build directory."
                   )
 
+              if not configured_file.is_file():
+                  project_icon = (project / icon_path).resolve()
+                  try:
+                      project_icon.relative_to(project.resolve())
+                  except ValueError:
+                      raise SystemExit("ERROR: Icon path is outside project directory.")
+                  if project_icon.is_file():
+                      configured_file = project_icon
+
               if configured_file.is_file():
                   icon_file = configured_file
                   print("Icon found using iconPath:", icon_file)
-
               else:
-                  print("Configured iconPath file not found.")
+                  print("Configured iconPath file not found in build root or project folder.")
 
           # 2. Search common icon filenames if iconPath is missing.
           if icon_file is None:
@@ -756,6 +778,13 @@ jobs:
           import android.webkit.WebResourceRequest;
           import android.webkit.WebResourceResponse;
           import android.content.ActivityNotFoundException;
+          import android.content.ContentValues;
+          import android.provider.MediaStore;
+          import android.util.Base64;
+          import android.widget.Toast;
+          import java.io.OutputStream;
+          import java.io.File;
+          import java.io.FileOutputStream;
 
           import androidx.webkit.WebViewAssetLoader;
 
@@ -765,6 +794,10 @@ jobs:
               private static final int FILE_CHOOSER_REQUEST_CODE = 1001;
               private static final int WAS_WEB_PERMISSION_REQUEST = 7302;
               private static final int WAS_GEO_PERMISSION_REQUEST = 7303;
+              private static final int WAS_DOWNLOAD_PERMISSION_REQUEST = 7304;
+              private String pendingDownloadName;
+              private String pendingDownloadMime;
+              private String pendingDownloadBase64;
               private PermissionRequest pendingWebPermissionRequest;
               private String[] pendingAndroidPermissions;
               private GeolocationPermissions.Callback pendingGeoCallback;
@@ -899,6 +932,16 @@ jobs:
                       if (pendingGeoCallback != null && pendingGeoOrigin != null) pendingGeoCallback.invoke(pendingGeoOrigin, granted, false);
                       pendingGeoCallback = null;
                       pendingGeoOrigin = null;
+                  }} else if (requestCode == WAS_DOWNLOAD_PERMISSION_REQUEST) {{
+                      boolean granted = checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
+                      if (granted && pendingDownloadBase64 != null) {{
+                          saveDownloadFile(pendingDownloadName, pendingDownloadMime, pendingDownloadBase64);
+                      }} else {{
+                          Toast.makeText(this, "Storage permission denied. Download was not saved.", Toast.LENGTH_LONG).show();
+                      }}
+                      pendingDownloadBase64 = null;
+                      pendingDownloadName = null;
+                      pendingDownloadMime = null;
                   }}
               }}
 
@@ -1043,15 +1086,79 @@ jobs:
                               request.setNotificationVisibility(android.app.DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
                               request.setAllowedOverMetered(true);
                               request.setAllowedOverRoaming(false);
-                              if (filename != null && !filename.isEmpty()) {
-                                  request.setDestinationInExternalPublicDir(android.os.Environment.DIRECTORY_DOWNLOADS, filename.replaceAll("[^a-zA-Z0-9._-]", "_"));
-                              }
                               manager.enqueue(request);
+                              Toast.makeText(MainActivity.this, "Download started", Toast.LENGTH_SHORT).show();
                           } catch (Exception error) {
-                              android.util.Log.e("WebAppStudioDownload", "Download failed", error);
+                              android.util.Log.e("WebAppStudioDownload", "URL download failed", error);
+                              Toast.makeText(MainActivity.this, "Download failed: " + error.getMessage(), Toast.LENGTH_LONG).show();
                           }
                       });
                       return true;
+                  }
+
+                  @android.webkit.JavascriptInterface
+                  public boolean saveBase64(String filename, String mimeType, String base64Data) {
+                      if (base64Data == null || base64Data.length() > 36 * 1024 * 1024) return false;
+                      final String safeName = sanitizeDownloadName(filename);
+                      final String safeMime = (mimeType == null || mimeType.trim().isEmpty()) ? "application/octet-stream" : mimeType;
+                      runOnUiThread(() -> {
+                          if (android.os.Build.VERSION.SDK_INT >= 29 || android.os.Build.VERSION.SDK_INT < 23 || checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED) {
+                              saveDownloadFile(safeName, safeMime, base64Data);
+                          } else {
+                              pendingDownloadName = safeName;
+                              pendingDownloadMime = safeMime;
+                              pendingDownloadBase64 = base64Data;
+                              requestPermissions(new String[]{android.Manifest.permission.WRITE_EXTERNAL_STORAGE}, WAS_DOWNLOAD_PERMISSION_REQUEST);
+                          }
+                      });
+                      return true;
+                  }
+              }
+
+              private String sanitizeDownloadName(String name) {
+                  String value = (name == null || name.trim().isEmpty()) ? "download.bin" : name.trim();
+                  value = value.replaceAll("[^a-zA-Z0-9._-]", "_");
+                  return value.length() > 120 ? value.substring(value.length() - 120) : value;
+              }
+
+              private void saveDownloadFile(String filename, String mimeType, String base64Data) {
+                  OutputStream output = null;
+                  try {
+                      byte[] bytes = Base64.decode(base64Data, Base64.DEFAULT);
+                      if (android.os.Build.VERSION.SDK_INT >= 29) {
+                          ContentValues values = new ContentValues();
+                          values.put(MediaStore.Downloads.DISPLAY_NAME, filename);
+                          values.put(MediaStore.Downloads.MIME_TYPE, mimeType);
+                          values.put(MediaStore.Downloads.RELATIVE_PATH, android.os.Environment.DIRECTORY_DOWNLOADS);
+                          values.put(MediaStore.Downloads.IS_PENDING, 1);
+                          Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                          if (uri == null) throw new IllegalStateException("Could not create Downloads entry.");
+                          output = getContentResolver().openOutputStream(uri);
+                          if (output == null) throw new IllegalStateException("Could not open Downloads file.");
+                          output.write(bytes);
+                          output.flush();
+                          output.close();
+                          output = null;
+                          ContentValues ready = new ContentValues();
+                          ready.put(MediaStore.Downloads.IS_PENDING, 0);
+                          getContentResolver().update(uri, ready, null, null);
+                      } else {
+                          File directory = android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS);
+                          if (!directory.exists() && !directory.mkdirs()) throw new IllegalStateException("Could not create Downloads folder.");
+                          File file = new File(directory, filename);
+                          output = new FileOutputStream(file);
+                          output.write(bytes);
+                          output.flush();
+                          output.close();
+                          output = null;
+                      }
+                      Toast.makeText(this, "Saved to Downloads: " + filename, Toast.LENGTH_LONG).show();
+                      android.util.Log.i("WebAppStudioDownload", "Saved " + bytes.length + " bytes to Downloads/" + filename);
+                  } catch (Exception error) {
+                      android.util.Log.e("WebAppStudioDownload", "Blob download failed", error);
+                      Toast.makeText(this, "Download failed: " + error.getMessage(), Toast.LENGTH_LONG).show();
+                  } finally {
+                      if (output != null) try { output.close(); } catch (Exception ignored) { }
                   }
               }
           """
@@ -1061,7 +1168,7 @@ jobs:
                   java_code,
                   count=1
               )
-              print("Native DownloadManager bridge generated (Android scoped storage; no storage permission requested).")
+              print("Native DownloadsBridge generated: Blob/Base64 files saved to Downloads with MediaStore on Android 10+, legacy runtime permission only on Android 6-9.")
 
           if "location" in detected_features:
               java_code = java_code.replace(
