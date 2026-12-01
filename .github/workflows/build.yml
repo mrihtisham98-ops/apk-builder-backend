@@ -665,16 +665,10 @@ jobs:
                   )
 
           else:
-              if icon_path:
-                  raise SystemExit(
-                      "ERROR: iconPath was provided but no valid icon "
-                      "image was found."
-                  )
-
-              print(
-                  "WARNING: No custom icon was uploaded. "
-                  "Android default icon will be used."
-              )
+    print(
+        "WARNING: Configured app icon was not found. "
+        "Continuing with Android default icon."
+    )
 
           # Write the final manifest after setting icon attributes.
           ET.ElementTree(manifest).write(
