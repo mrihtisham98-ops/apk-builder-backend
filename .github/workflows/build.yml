@@ -392,26 +392,39 @@ jobs:
                   pass
           app_source = "\n".join(feature_sources)
           feature_patterns = {
-              "notifications": [r"AppNotifications\s*\.\s*(?:show|requestPermission)", r"showAppNotification\s*\(", r"AndroidNotifications\s*\.", r"Notification\s*\.", r"new\s+Notification\s*\("],
-              "camera": [r"getUserMedia\s*\(\s*\{[^}]*\bvideo\s*:", r"AndroidCamera\s*\.", r"capture=.{0,20}camera", r"facingMode"],
-              "microphone": [r"getUserMedia\s*\(\s*\{[^}]*\baudio\s*:", r"AndroidMicrophone\s*\.", r"MediaRecorder\s*\(", r"audio\s*:\s*true"],
-              "location": [r"navigator\s*\.\s*geolocation", r"AndroidLocation\s*\."],
-              "vibration": [r"navigator\s*\.\s*vibrate", r"AndroidVibration\s*\."],
-              "gallery": [r"<input[^>]+type=[\"']file", r"AndroidGallery\s*\."],
-              "downloads": [r"download\s*=", r"\.download\s*=", r"URL\.createObjectURL", r"saveAs\s*\("],
+              "notifications": [r"AppNotifications\s*\.\s*(?:show|requestPermission)", r"showAppNotification\s*\(", r"AndroidNotifications\s*\.", r"AndroidScreen\s*\.\s*notify"],
+              "camera": [r"getUserMedia\s*\(\s*\{[^}]*\bvideo\s*:", r"AndroidCamera\s*\.", r"AndroidScreen\s*\.\s*camera", r"capture=.{0,20}camera", r"facingMode"],
+              "microphone": [r"getUserMedia\s*\(\s*\{[^}]*\baudio\s*:", r"AndroidMicrophone\s*\.", r"AndroidScreen\s*\.\s*microphone", r"MediaRecorder\s*\(", r"audio\s*:\s*true"],
+              "location": [r"navigator\s*\.\s*geolocation", r"AndroidLocation\s*\.", r"AndroidScreen\s*\.\s*location"],
+              "vibration": [r"navigator\s*\.\s*vibrate", r"AndroidVibration\s*\.", r"AndroidScreen\s*\.\s*vibrate"],
+              "gallery": [r"<input[^>]+type=[\"']file", r"AndroidGallery\s*\.", r"AndroidScreen\s*\.\s*pickFile"],
+              "share": [r"AndroidScreen\s*\.\s*share", r"navigator\s*\.\s*share"],
+              "downloads": [r"AndroidScreen\s*\.\s*download", r"AndroidDownloads\s*\."],
           }
           detected_features = []
           for feature, patterns in feature_patterns.items():
               if any(re.search(pattern, app_source, re.IGNORECASE | re.DOTALL) for pattern in patterns):
                   detected_features.append(feature)
+          # The editor's permission profile marks supported capabilities as enabled.
+          # This adds their Android manifest/runtime support, but never grants them:
+          # Android still asks the user when a protected feature is first used.
+          permission_profile = assets / "android-permissions.json"
+          if permission_profile.is_file():
+              try:
+                  profile = json.loads(permission_profile.read_text(encoding="utf-8"))
+                  enabled_profile = profile.get("enabled", {}) if isinstance(profile, dict) else {}
+                  for feature in ("camera", "microphone", "location", "notifications", "gallery", "vibration", "share", "downloads"):
+                      if enabled_profile.get(feature) is True and feature not in detected_features:
+                          detected_features.append(feature)
+              except Exception as error:
+                  raise SystemExit("ERROR: android-permissions.json is invalid: " + str(error))
           print("========== AUTOMATIC NATIVE FEATURE REPORT ==========")
           print("Detected features:", ", ".join(detected_features) if detected_features else "None")
           print("Notification native bridge:", "ENABLED" if "notifications" in detected_features else "NOT REQUIRED")
           print("Camera runtime permission bridge:", "ENABLED" if "camera" in detected_features else "NOT REQUIRED")
           print("Microphone runtime permission bridge:", "ENABLED" if "microphone" in detected_features else "NOT REQUIRED")
           print("Location runtime permission bridge:", "ENABLED" if "location" in detected_features else "NOT REQUIRED")
-          print("Gallery:", "Existing WebView system file picker preserved" if "gallery" in detected_features else "Available through standard HTML file inputs")
-          print("Downloads:", "Native DownloadManager + Blob/Data URL bridge enabled for every APK")
+          print("Gallery:", "Existing WebView system file picker preserved" if "gallery" in detected_features else "NOT REQUIRED")
           print("=====================================================")
 
           # Create Android manifest.
@@ -439,16 +452,12 @@ jobs:
               "camera": ["android.permission.CAMERA"],
               "microphone": ["android.permission.RECORD_AUDIO"],
               "location": ["android.permission.ACCESS_COARSE_LOCATION", "android.permission.ACCESS_FINE_LOCATION"],
-              "vibration": ["android.permission.VIBRATE"],
-              "downloads": ["android.permission.WRITE_EXTERNAL_STORAGE"],
           }
           for feature, permission_names in native_permissions.items():
               if feature in detected_features:
                   for permission_name in permission_names:
                       permission_node = ET.SubElement(manifest, "uses-permission")
                       permission_node.set(f"{{{android_ns}}}name", permission_name)
-                      if permission_name == "android.permission.WRITE_EXTERNAL_STORAGE":
-                          permission_node.set(f"{{{android_ns}}}maxSdkVersion", "28")
                       print("Added Android permission:", permission_name)
 
           application = ET.SubElement(manifest, "application")
@@ -502,27 +511,24 @@ jobs:
 
           icon_file = None
 
-          # 1. Try the configured path in both supported build layouts.
-          # R2 ZIP assets are extracted under source/project, while legacy
-          # builds may place the icon directly under source.
-          if icon_path and isinstance(icon_path, str) and icon_path.strip():
-              relative_icon = Path(icon_path.strip().replace("\\", "/"))
-              if relative_icon.is_absolute() or ".." in relative_icon.parts:
-                  raise SystemExit("ERROR: Unsafe iconPath in build configuration.")
+          # 1. First try the exact iconPath from build-config.json.
+          if icon_path and isinstance(icon_path, str):
+              configured_file = (source / icon_path).resolve()
+              source_resolved = source.resolve()
 
-              for icon_base in (source / "project", source):
-                  configured_file = (icon_base / relative_icon).resolve()
-                  try:
-                      configured_file.relative_to(source.resolve())
-                  except ValueError:
-                      raise SystemExit("ERROR: Icon path is outside build directory.")
-                  if configured_file.is_file():
-                      icon_file = configured_file
-                      print("Icon found using iconPath:", icon_file)
-                      break
+              try:
+                  configured_file.relative_to(source_resolved)
+              except ValueError:
+                  raise SystemExit(
+                      "ERROR: Icon path is outside build directory."
+                  )
 
-              if icon_file is None:
-                  print("Configured iconPath not found at project root or build root.")
+              if configured_file.is_file():
+                  icon_file = configured_file
+                  print("Icon found using iconPath:", icon_file)
+
+              else:
+                  print("Configured iconPath file not found.")
 
           # 2. Search common icon filenames if iconPath is missing.
           if icon_file is None:
@@ -542,34 +548,30 @@ jobs:
                   "launcher.webp"
               ]
 
-              for icon_base in (source / "project", source):
-                  for filename in preferred_names:
-                      candidate = icon_base / filename
-                      if candidate.is_file():
-                          icon_file = candidate
-                          print("Icon found using filename:", candidate)
-                          break
-                  if icon_file is not None:
+              for filename in preferred_names:
+                  candidate = source / filename
+
+                  if candidate.is_file():
+                      icon_file = candidate
+                      print("Icon found using filename:", candidate)
                       break
 
-          # 3. Search uploaded project images. Prefer filenames that clearly
-          # identify an app icon; never pick an arbitrary in-app photo when
-          # several unrelated images are present.
+          # 3. Search uploaded image files outside the project folder.
           if icon_file is None:
               image_candidates = []
-              search_roots = [source / "project", source]
-              seen_paths = set()
-              for search_root in search_roots:
-                  if not search_root.exists():
+
+              for candidate in source.rglob("*"):
+                  if not candidate.is_file():
                       continue
-                  for candidate in search_root.rglob("*"):
-                      if not candidate.is_file() or candidate.resolve() in seen_paths:
-                          continue
-                      seen_paths.add(candidate.resolve())
-                      if candidate.name == "build-config.json":
-                          continue
-                      if candidate.suffix.lower() in supported_extensions:
-                          image_candidates.append(candidate)
+
+                  if "project" in candidate.relative_to(source).parts:
+                      continue
+
+                  if candidate.name == "build-config.json":
+                      continue
+
+                  if candidate.suffix.lower() in supported_extensions:
+                      image_candidates.append(candidate)
 
               named_candidates = [
                   item for item in image_candidates
@@ -681,8 +683,8 @@ jobs:
               # A missing optional custom icon must never stop an APK build.
               # Keep the default launcher icon configured in the Android template.
               print(
-                  "WARNING: No usable custom icon was found. "
-                  "The Android template default icon will be used."
+                  "WARNING: Configured custom icon was not found or was invalid. "
+                  "Continuing with Android default icon."
               )
 
           # Write the final manifest after setting icon attributes.
@@ -741,16 +743,6 @@ jobs:
           import android.os.Bundle;
           import android.content.Intent;
           import android.net.Uri;
-          import android.app.DownloadManager;
-          import android.content.ContentValues;
-          import android.database.Cursor;
-          import android.os.Environment;
-          import android.provider.MediaStore;
-          import android.util.Base64;
-          import android.widget.Toast;
-          import java.io.OutputStream;
-          import java.io.File;
-          import java.io.FileOutputStream;
           import android.webkit.WebView;
           import android.webkit.WebViewClient;
           import android.webkit.WebChromeClient;
@@ -773,11 +765,6 @@ jobs:
               private static final int FILE_CHOOSER_REQUEST_CODE = 1001;
               private static final int WAS_WEB_PERMISSION_REQUEST = 7302;
               private static final int WAS_GEO_PERMISSION_REQUEST = 7303;
-              private static final int WAS_DOWNLOAD_PERMISSION_REQUEST = 7304;
-              private String pendingDownloadUrl;
-              private String pendingDownloadUserAgent;
-              private String pendingDownloadDisposition;
-              private String pendingDownloadMimeType;
               private PermissionRequest pendingWebPermissionRequest;
               private String[] pendingAndroidPermissions;
               private GeolocationPermissions.Callback pendingGeoCallback;
@@ -806,14 +793,6 @@ jobs:
                       public WebResourceResponse shouldInterceptRequest(
                               WebView view, WebResourceRequest request) {{
                           return assetLoader.shouldInterceptRequest(request.getUrl());
-                      }}
-                      @Override
-                      public void onPageFinished(WebView view, String url) {{
-                          super.onPageFinished(view, url);
-                          if (url != null && url.startsWith("https://appassets.androidplatform.net/")) {{
-                              String downloadScript = "(function(){{if(window.__wasDownloadHook)return;window.__wasDownloadHook=true;document.addEventListener('click',function(e){{var a=e.target&&e.target.closest?e.target.closest('a[download]'):null;if(!a)return;var u=a.href||'';if(!/^(blob:|data:)/i.test(u))return;e.preventDefault();e.stopPropagation();fetch(u).then(function(r){{return r.blob()}}).then(function(b){{var reader=new FileReader();reader.onloadend=function(){{var data=String(reader.result||'').split(',')[1]||'';if(window.AndroidDownloads&&AndroidDownloads.saveBase64){{AndroidDownloads.saveBase64(a.download||'download',b.type||'application/octet-stream',data)}}else{{console.error('Native download bridge unavailable')}}}};reader.readAsDataURL(b)}}).catch(function(err){{console.error('Download failed',err)}})}},true)}})();";
-                              view.evaluateJavascript(downloadScript, null);
-                          }}
                       }}
                   }});
 
@@ -871,99 +850,8 @@ jobs:
                       }}
                   }});
 
-                  webView.setDownloadListener((url, userAgent, contentDisposition, mimeType, contentLength) -> {{
-                      enqueueWebDownload(url, userAgent, contentDisposition, mimeType);
-                  }});
-                  webView.addJavascriptInterface(new WasDownloadBridge(), "AndroidDownloads");
                   webView.loadUrl("https://appassets.androidplatform.net/assets/index.html");
                   setContentView(webView);
-              }}
-
-              private String safeDownloadName(String name) {{
-                  String value = name == null ? "download" : name.trim();
-                  value = value.replace("/", "_").replace("\\\\", "_").replace(":", "_").replace("*", "_").replace("?", "_").replace("\\"", "_").replace("<", "_").replace(">", "_").replace("|", "_");
-                  if (value.isEmpty()) value = "download";
-                  return value.length() > 120 ? value.substring(0, 120) : value;
-              }}
-
-              private void enqueueWebDownload(String url, String userAgent, String contentDisposition, String mimeType) {{
-                  try {{
-                      if (url == null || !(url.startsWith("http://") || url.startsWith("https://"))) {{
-                          Toast.makeText(this, "This download format is not supported.", Toast.LENGTH_LONG).show();
-                          return;
-                      }}
-                      if (android.os.Build.VERSION.SDK_INT >= 23 && android.os.Build.VERSION.SDK_INT <= 28 && checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {{
-                          pendingDownloadUrl = url;
-                          pendingDownloadUserAgent = userAgent;
-                          pendingDownloadDisposition = contentDisposition;
-                          pendingDownloadMimeType = mimeType;
-                          requestPermissions(new String[]{{android.Manifest.permission.WRITE_EXTERNAL_STORAGE}}, WAS_DOWNLOAD_PERMISSION_REQUEST);
-                          return;
-                      }}
-                      DownloadManager.Request request = new DownloadManager.Request(Uri.parse(url));
-                      String fileName = safeDownloadName(android.webkit.URLUtil.guessFileName(url, contentDisposition, mimeType));
-                      if (contentDisposition != null) {{
-                          String guessed = android.webkit.URLUtil.guessFileName(url, contentDisposition, mimeType);
-                          if (guessed != null && !guessed.trim().isEmpty()) fileName = safeDownloadName(guessed);
-                      }}
-                      request.setTitle(fileName);
-                      request.setDescription("Downloading file");
-                      request.setMimeType(mimeType == null ? "application/octet-stream" : mimeType);
-                      request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
-                      request.setAllowedOverMetered(true);
-                      request.setAllowedOverRoaming(true);
-                      String cookies = android.webkit.CookieManager.getInstance().getCookie(url);
-                      if (cookies != null) request.addRequestHeader("Cookie", cookies);
-                      if (userAgent != null) request.addRequestHeader("User-Agent", userAgent);
-                      request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName);
-                      DownloadManager manager = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
-                      if (manager == null) throw new IllegalStateException("Download service unavailable");
-                      manager.enqueue(request);
-                      Toast.makeText(this, "Download started. Check Downloads.", Toast.LENGTH_LONG).show();
-                  }} catch (Exception error) {{
-                      Toast.makeText(this, "Download failed: " + error.getMessage(), Toast.LENGTH_LONG).show();
-                  }}
-              }}
-
-              private class WasDownloadBridge {{
-                  @android.webkit.JavascriptInterface
-                  public void saveBase64(String fileName, String mimeType, String base64Data) {{
-                      // This bridge is intended only for the packaged local app page.
-                      if (webView == null || webView.getUrl() == null || !webView.getUrl().startsWith("https://appassets.androidplatform.net/")) return;
-                      try {{
-                          if (base64Data == null || base64Data.length() > 24 * 1024 * 1024) throw new IllegalArgumentException("File is too large");
-                          byte[] bytes = Base64.decode(base64Data, Base64.DEFAULT);
-                          String safeName = safeDownloadName(fileName);
-                          String type = (mimeType == null || mimeType.isEmpty()) ? "application/octet-stream" : mimeType;
-                          if (android.os.Build.VERSION.SDK_INT >= 29) {{
-                              ContentValues values = new ContentValues();
-                              values.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
-                              values.put(MediaStore.Downloads.MIME_TYPE, type);
-                              values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
-                              values.put(MediaStore.Downloads.IS_PENDING, 1);
-                              Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
-                              if (uri == null) throw new IllegalStateException("Could not create Downloads file");
-                              try (OutputStream output = getContentResolver().openOutputStream(uri)) {{
-                                  if (output == null) throw new IllegalStateException("Could not open Downloads file");
-                                  output.write(bytes);
-                              }}
-                              ContentValues ready = new ContentValues();
-                              ready.put(MediaStore.Downloads.IS_PENDING, 0);
-                              getContentResolver().update(uri, ready, null, null);
-                          }} else {{
-                              File folder = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
-                              if (folder == null) throw new IllegalStateException("Downloads folder unavailable");
-                              if (!folder.exists()) folder.mkdirs();
-                              File outputFile = new File(folder, safeName);
-                              try (FileOutputStream output = new FileOutputStream(outputFile)) {{ output.write(bytes); }}
-                          }}
-                          String savedMessage = android.os.Build.VERSION.SDK_INT >= 29 ? "File saved to Downloads." : "File saved inside app storage Downloads folder.";
-                          runOnUiThread(() -> Toast.makeText(MainActivity.this, savedMessage, Toast.LENGTH_LONG).show());
-                      }} catch (Exception error) {{
-                          String message = error.getMessage() == null ? "Unknown error" : error.getMessage();
-                          runOnUiThread(() -> Toast.makeText(MainActivity.this, "Save failed: " + message, Toast.LENGTH_LONG).show());
-                      }}
-                  }}
               }}
 
               private void handleWebPermissionRequest(PermissionRequest request) {{
@@ -1006,18 +894,6 @@ jobs:
                       if (request != null) {{
                           if (granted) request.grant(request.getResources()); else request.deny();
                       }}
-                  }} else if (requestCode == WAS_DOWNLOAD_PERMISSION_REQUEST) {{
-                      boolean granted = grantResults != null && grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
-                      String url = pendingDownloadUrl;
-                      String agent = pendingDownloadUserAgent;
-                      String disposition = pendingDownloadDisposition;
-                      String mime = pendingDownloadMimeType;
-                      pendingDownloadUrl = null;
-                      pendingDownloadUserAgent = null;
-                      pendingDownloadDisposition = null;
-                      pendingDownloadMimeType = null;
-                      if (granted && url != null) enqueueWebDownload(url, agent, disposition, mime);
-                      else Toast.makeText(this, "Storage permission denied. Download cancelled.", Toast.LENGTH_LONG).show();
                   }} else if (requestCode == WAS_GEO_PERMISSION_REQUEST) {{
                       boolean granted = checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED || checkSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED;
                       if (pendingGeoCallback != null && pendingGeoOrigin != null) pendingGeoCallback.invoke(pendingGeoOrigin, granted, false);
@@ -1112,6 +988,80 @@ jobs:
                   count=1
               )
               print("Native NotificationBridge generated and registered.")
+
+          if "share" in detected_features:
+              java_code = java_code.replace(
+                  'webView.loadUrl("https://appassets.androidplatform.net/assets/index.html");',
+                  'webView.addJavascriptInterface(new ShareBridge(), "AndroidShare");\n                  webView.loadUrl("https://appassets.androidplatform.net/assets/index.html");'
+              )
+              share_bridge = """              private class ShareBridge {
+                  @android.webkit.JavascriptInterface
+                  public boolean share(String title, String text, String url) {
+                      runOnUiThread(() -> {
+                          try {
+                              StringBuilder content = new StringBuilder();
+                              if (text != null && !text.isEmpty()) content.append(text);
+                              if (url != null && !url.isEmpty()) {
+                                  if (content.length() > 0) content.append("\n");
+                                  content.append(url);
+                              }
+                              Intent sendIntent = new Intent(Intent.ACTION_SEND);
+                              sendIntent.setType("text/plain");
+                              sendIntent.putExtra(Intent.EXTRA_SUBJECT, title == null ? "Share" : title);
+                              sendIntent.putExtra(Intent.EXTRA_TEXT, content.toString());
+                              startActivity(Intent.createChooser(sendIntent, title == null ? "Share" : title));
+                          } catch (Exception error) {
+                              android.util.Log.e("WebAppStudioShare", "Share failed", error);
+                          }
+                      });
+                      return true;
+                  }
+              }
+          """
+              java_code = re.sub(
+                  r'@Override\s+protected void onActivityResult\(',
+                  share_bridge + '@Override\n    protected void onActivityResult(',
+                  java_code,
+                  count=1
+              )
+              print("Native Android ShareBridge generated and registered (no permission required).")
+
+          if "downloads" in detected_features:
+              java_code = java_code.replace(
+                  'webView.loadUrl("https://appassets.androidplatform.net/assets/index.html");',
+                  'webView.addJavascriptInterface(new DownloadsBridge(), "AndroidDownloads");\n                  webView.loadUrl("https://appassets.androidplatform.net/assets/index.html");'
+              )
+              downloads_bridge = """              private class DownloadsBridge {
+                  @android.webkit.JavascriptInterface
+                  public boolean download(String url, String filename) {
+                      runOnUiThread(() -> {
+                          try {
+                              android.app.DownloadManager manager = (android.app.DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+                              android.app.DownloadManager.Request request = new android.app.DownloadManager.Request(Uri.parse(url));
+                              request.setTitle(filename == null || filename.isEmpty() ? "Download" : filename);
+                              request.setDescription("Downloading file");
+                              request.setNotificationVisibility(android.app.DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+                              request.setAllowedOverMetered(true);
+                              request.setAllowedOverRoaming(false);
+                              if (filename != null && !filename.isEmpty()) {
+                                  request.setDestinationInExternalPublicDir(android.os.Environment.DIRECTORY_DOWNLOADS, filename.replaceAll("[^a-zA-Z0-9._-]", "_"));
+                              }
+                              manager.enqueue(request);
+                          } catch (Exception error) {
+                              android.util.Log.e("WebAppStudioDownload", "Download failed", error);
+                          }
+                      });
+                      return true;
+                  }
+              }
+          """
+              java_code = re.sub(
+                  r'@Override\s+protected void onActivityResult\(',
+                  downloads_bridge + '@Override\n    protected void onActivityResult(',
+                  java_code,
+                  count=1
+              )
+              print("Native DownloadManager bridge generated (Android scoped storage; no storage permission requested).")
 
           if "location" in detected_features:
               java_code = java_code.replace(
