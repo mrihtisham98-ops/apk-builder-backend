@@ -665,10 +665,12 @@ jobs:
                   )
 
           else:
-    print(
-        "WARNING: Configured app icon was not found. "
-        "Continuing with Android default icon."
-    )
+              # A missing optional custom icon must never stop an APK build.
+              # Keep the default launcher icon configured in the Android template.
+              print(
+                  "WARNING: Configured custom icon was not found or was invalid. "
+                  "Continuing with Android default icon."
+              )
 
           # Write the final manifest after setting icon attributes.
           ET.ElementTree(manifest).write(
