@@ -393,8 +393,8 @@ jobs:
           app_source = "\n".join(feature_sources)
           feature_patterns = {
               "notifications": [r"AppNotifications\s*\.\s*(?:show|requestPermission)", r"showAppNotification\s*\(", r"AndroidNotifications\s*\."],
-              "camera": [r"getUserMedia\s*\(\s*\{[^}]*\bvideo\s*:", r"AndroidCamera\s*\.", r"capture=.{0,20}camera"],
-              "microphone": [r"getUserMedia\s*\(\s*\{[^}]*\baudio\s*:", r"AndroidMicrophone\s*\.", r"MediaRecorder\s*\("],
+              "camera": [r"getUserMedia\s*\(\s*\{[^}]*\bvideo\s*:", r"AndroidCamera\s*\.", r"capture=.{0,20}camera", r"facingMode"],
+              "microphone": [r"getUserMedia\s*\(\s*\{[^}]*\baudio\s*:", r"AndroidMicrophone\s*\.", r"MediaRecorder\s*\(", r"audio\s*:\s*true"],
               "location": [r"navigator\s*\.\s*geolocation", r"AndroidLocation\s*\."],
               "vibration": [r"navigator\s*\.\s*vibrate", r"AndroidVibration\s*\."],
               "gallery": [r"<input[^>]+type=[\"']file", r"AndroidGallery\s*\."],
@@ -406,8 +406,10 @@ jobs:
           print("========== AUTOMATIC NATIVE FEATURE REPORT ==========")
           print("Detected features:", ", ".join(detected_features) if detected_features else "None")
           print("Notification native bridge:", "ENABLED" if "notifications" in detected_features else "NOT REQUIRED")
-          print("Camera/microphone/location:", "DETECTED — runtime bridge integration pending" if any(x in detected_features for x in ("camera", "microphone", "location")) else "NOT REQUIRED")
-          print("Gallery:", "WebView system file picker available" if "gallery" in detected_features else "NOT REQUIRED")
+          print("Camera runtime permission bridge:", "ENABLED" if "camera" in detected_features else "NOT REQUIRED")
+          print("Microphone runtime permission bridge:", "ENABLED" if "microphone" in detected_features else "NOT REQUIRED")
+          print("Location runtime permission bridge:", "ENABLED" if "location" in detected_features else "NOT REQUIRED")
+          print("Gallery:", "Existing WebView system file picker preserved" if "gallery" in detected_features else "NOT REQUIRED")
           print("=====================================================")
 
           # Create Android manifest.
@@ -430,6 +432,18 @@ jobs:
                   "android.permission.POST_NOTIFICATIONS"
               )
               print("Added Android permission: POST_NOTIFICATIONS")
+
+          native_permissions = {
+              "camera": ["android.permission.CAMERA"],
+              "microphone": ["android.permission.RECORD_AUDIO"],
+              "location": ["android.permission.ACCESS_COARSE_LOCATION", "android.permission.ACCESS_FINE_LOCATION"],
+          }
+          for feature, permission_names in native_permissions.items():
+              if feature in detected_features:
+                  for permission_name in permission_names:
+                      permission_node = ET.SubElement(manifest, "uses-permission")
+                      permission_node.set(f"{{{android_ns}}}name", permission_name)
+                      print("Added Android permission:", permission_name)
 
           application = ET.SubElement(manifest, "application")
           application.set(f"{{{android_ns}}}label", app_name)
@@ -721,7 +735,12 @@ jobs:
           import android.webkit.WebView;
           import android.webkit.WebViewClient;
           import android.webkit.WebChromeClient;
+          import android.webkit.PermissionRequest;
+          import android.webkit.GeolocationPermissions;
           import android.webkit.WebSettings;
+          import android.content.pm.PackageManager;
+          import java.util.ArrayList;
+          import java.util.List;
           import android.webkit.ValueCallback;
           import android.webkit.WebResourceRequest;
           import android.webkit.WebResourceResponse;
@@ -733,6 +752,14 @@ jobs:
               private WebView webView;
               private ValueCallback<Uri[]> filePathCallback;
               private static final int FILE_CHOOSER_REQUEST_CODE = 1001;
+              private static final int WAS_WEB_PERMISSION_REQUEST = 7302;
+              private static final int WAS_GEO_PERMISSION_REQUEST = 7303;
+              private PermissionRequest pendingWebPermissionRequest;
+              private String[] pendingAndroidPermissions;
+              private GeolocationPermissions.Callback pendingGeoCallback;
+              private String pendingGeoOrigin;
+              private static final boolean WAS_CAMERA_ENABLED = {str("camera" in detected_features).lower()};
+              private static final boolean WAS_MICROPHONE_ENABLED = {str("microphone" in detected_features).lower()};
 
               @Override
               protected void onCreate(Bundle savedInstanceState) {{
@@ -769,6 +796,23 @@ jobs:
                       }}
 
                       @Override
+                      public void onPermissionRequest(final PermissionRequest request) {{
+                          if (android.os.Build.VERSION.SDK_INT < 23) {{
+                              request.grant(request.getResources());
+                              return;
+                          }}
+                          runOnUiThread(() -> handleWebPermissionRequest(request));
+                      }}
+
+                      @Override
+                      public void onPermissionRequestCanceled(PermissionRequest request) {{
+                          if (MainActivity.this.pendingWebPermissionRequest == request) {{
+                              MainActivity.this.pendingWebPermissionRequest = null;
+                              MainActivity.this.pendingAndroidPermissions = null;
+                          }}
+                      }}
+
+                      @Override
                       public boolean onShowFileChooser(
                               WebView webView,
                               ValueCallback<Uri[]> filePathCallback,
@@ -797,6 +841,54 @@ jobs:
 
                   webView.loadUrl("https://appassets.androidplatform.net/assets/index.html");
                   setContentView(webView);
+              }}
+
+              private void handleWebPermissionRequest(PermissionRequest request) {{
+                  if (request == null) return;
+                  List<String> needed = new ArrayList<>();
+                  String[] resources = request.getResources();
+                  for (String resource : resources) {{
+                      if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(resource)) {{
+                          if (!WAS_CAMERA_ENABLED) {{ request.deny(); return; }}
+                          if (checkSelfPermission(android.Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) needed.add(android.Manifest.permission.CAMERA);
+                      }} else if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(resource)) {{
+                          if (!WAS_MICROPHONE_ENABLED) {{ request.deny(); return; }}
+                          if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) needed.add(android.Manifest.permission.RECORD_AUDIO);
+                      }} else {{
+                          request.deny();
+                          return;
+                      }}
+                  }}
+                  if (needed.isEmpty()) {{
+                      request.grant(resources);
+                  }} else if (pendingWebPermissionRequest != null) {{
+                      request.deny();
+                  }} else {{
+                      pendingWebPermissionRequest = request;
+                      pendingAndroidPermissions = needed.toArray(new String[0]);
+                      requestPermissions(pendingAndroidPermissions, WAS_WEB_PERMISSION_REQUEST);
+                  }}
+              }}
+
+              @Override
+              public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {{
+                  super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+                  if (requestCode == WAS_WEB_PERMISSION_REQUEST) {{
+                      boolean granted = pendingAndroidPermissions != null && pendingAndroidPermissions.length > 0;
+                      if (grantResults == null || grantResults.length == 0) granted = false;
+                      for (int result : grantResults) if (result != PackageManager.PERMISSION_GRANTED) granted = false;
+                      PermissionRequest request = pendingWebPermissionRequest;
+                      pendingWebPermissionRequest = null;
+                      pendingAndroidPermissions = null;
+                      if (request != null) {{
+                          if (granted) request.grant(request.getResources()); else request.deny();
+                      }}
+                  }} else if (requestCode == WAS_GEO_PERMISSION_REQUEST) {{
+                      boolean granted = checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED || checkSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+                      if (pendingGeoCallback != null && pendingGeoOrigin != null) pendingGeoCallback.invoke(pendingGeoOrigin, granted, false);
+                      pendingGeoCallback = null;
+                      pendingGeoOrigin = null;
+                  }}
               }}
 
               @Override
@@ -842,8 +934,8 @@ jobs:
                   'import android.webkit.WebView;\n'
               )
               java_code = java_code.replace(
-                  '                  webView.loadUrl("https://appassets.androidplatform.net/assets/index.html");',
-                  '                  webView.addJavascriptInterface(new NotificationBridge(), "AndroidNotifications");\n'
+                  'webView.loadUrl("https://appassets.androidplatform.net/assets/index.html");',
+                  'webView.addJavascriptInterface(new NotificationBridge(), "AndroidNotifications");\n'
                   '                  webView.loadUrl("https://appassets.androidplatform.net/assets/index.html");'
               )
               bridge_class = """              private static final int WAS_NOTIFICATION_PERMISSION_REQUEST = 7301;
@@ -878,12 +970,48 @@ jobs:
                   manager.notify((int)(System.currentTimeMillis() & 0x7fffffff), builder.build());
               }
           """
-              java_code = java_code.replace(
-                  '              @Override\n              protected void onActivityResult(',
-                  bridge_class + '              @Override\n              protected void onActivityResult(',
-                  1
+              java_code = re.sub(
+                  r'@Override\s+protected void onActivityResult\(',
+                  bridge_class + '@Override\n    protected void onActivityResult(',
+                  java_code,
+                  count=1
               )
               print("Native NotificationBridge generated and registered.")
+
+          if "location" in detected_features:
+              java_code = java_code.replace(
+                  'settings.setAllowContentAccess(true);',
+                  '                  settings.setAllowContentAccess(true);\n                  settings.setGeolocationEnabled(true);',
+                  1
+              )
+              geo_handler = """
+                  public void onGeolocationPermissionsShowPrompt(String origin, GeolocationPermissions.Callback callback) {
+                      if (android.os.Build.VERSION.SDK_INT < 23) {
+                          callback.invoke(origin, true, false);
+                          return;
+                      }
+                      boolean fine = MainActivity.this.checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+                      boolean coarse = MainActivity.this.checkSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+                      if (fine || coarse) {
+                          callback.invoke(origin, true, false);
+                      } else if (pendingGeoCallback != null) {
+                          callback.invoke(origin, false, false);
+                      } else {
+                          pendingGeoCallback = callback;
+                          pendingGeoOrigin = origin;
+                          MainActivity.this.requestPermissions(new String[]{android.Manifest.permission.ACCESS_COARSE_LOCATION, android.Manifest.permission.ACCESS_FINE_LOCATION}, WAS_GEO_PERMISSION_REQUEST);
+                      }
+                  }
+          """
+              java_code = java_code.replace(
+                  'public boolean onShowFileChooser(',
+                  geo_handler + '                      @Override\n                      public boolean onShowFileChooser(',
+                  1
+              )
+              print("Native geolocation runtime permission handler generated.")
+
+          if "camera" in detected_features or "microphone" in detected_features:
+              print("WebView camera/microphone runtime permission handler generated.")
 
           (java_dir / "MainActivity.java").write_text(
               java_code,
