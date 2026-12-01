@@ -426,6 +426,13 @@ jobs:
                           detected_features.append(feature)
               except Exception as error:
                   raise SystemExit("ERROR: android-permissions.json is invalid: " + str(error))
+          # AndroidScreen is injected into every generated APK. Always register
+          # its native Share and Downloads bridges, even when the user's HTML
+          # calls these APIs indirectly (for example from a generated ZIP tool).
+          for feature in ("share", "downloads"):
+              if feature not in detected_features:
+                  detected_features.append(feature)
+
           print("========== AUTOMATIC NATIVE FEATURE REPORT ==========")
           print("Detected features:", ", ".join(detected_features) if detected_features else "None")
           print("Notification native bridge:", "ENABLED" if "notifications" in detected_features else "NOT REQUIRED")
@@ -679,6 +686,21 @@ jobs:
                           output_file.stat().st_size,
                           "bytes"
                       )
+
+                  # Remove template adaptive-icon XMLs: Android 8+ prefers
+                  # mipmap-anydpi-v26/ic_launcher.xml over density PNGs. If left
+                  # untouched, the template's default Android logo wins even
+                  # though custom mipmap PNGs were generated successfully.
+                  adaptive_dirs = [
+                      root / "app/src/main/res/mipmap-anydpi-v26",
+                      root / "app/src/main/res/mipmap-anydpi"
+                  ]
+                  for adaptive_dir in adaptive_dirs:
+                      for adaptive_name in ("ic_launcher.xml", "ic_launcher_round.xml"):
+                          adaptive_file = adaptive_dir / adaptive_name
+                          if adaptive_file.is_file():
+                              adaptive_file.unlink()
+                              print("Removed template adaptive icon override:", adaptive_file)
 
                   # Set both standard and round launcher icons.
                   application.set(
@@ -935,7 +957,7 @@ jobs:
                   }} else if (requestCode == WAS_DOWNLOAD_PERMISSION_REQUEST) {{
                       boolean granted = checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
                       if (granted && pendingDownloadBase64 != null) {{
-                          saveDownloadFile(pendingDownloadName, pendingDownloadMime, pendingDownloadBase64);
+                          wasSaveDownloadFile(pendingDownloadName, pendingDownloadMime, pendingDownloadBase64);
                       }} else {{
                           Toast.makeText(this, "Storage permission denied. Download was not saved.", Toast.LENGTH_LONG).show();
                       }}
@@ -1159,11 +1181,11 @@ jobs:
                   @android.webkit.JavascriptInterface
                   public boolean saveBase64(String filename, String mimeType, String base64Data) {
                       if (base64Data == null || base64Data.length() > 36 * 1024 * 1024) return false;
-                      final String safeName = sanitizeDownloadName(filename);
+                      final String safeName = wasSanitizeDownloadName(filename);
                       final String safeMime = (mimeType == null || mimeType.trim().isEmpty()) ? "application/octet-stream" : mimeType;
                       runOnUiThread(() -> {
                           if (android.os.Build.VERSION.SDK_INT >= 29 || android.os.Build.VERSION.SDK_INT < 23 || checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED) {
-                              saveDownloadFile(safeName, safeMime, base64Data);
+                              wasSaveDownloadFile(safeName, safeMime, base64Data);
                           } else {
                               pendingDownloadName = safeName;
                               pendingDownloadMime = safeMime;
@@ -1264,6 +1286,62 @@ jobs:
 
           if "camera" in detected_features or "microphone" in detected_features:
               print("WebView camera/microphone runtime permission handler generated.")
+
+          # Guaranteed class-level download helpers. Keep these outside the
+          # optional DownloadsBridge so permission callbacks always compile.
+          download_helpers = r"""
+              private String wasSanitizeDownloadName(String name) {
+                  String value = (name == null || name.trim().isEmpty()) ? "download.bin" : name.trim();
+                  value = value.replaceAll("[^a-zA-Z0-9._-]", "_");
+                  return value.length() > 120 ? value.substring(value.length() - 120) : value;
+              }
+
+              private void wasSaveDownloadFile(String filename, String mimeType, String base64Data) {
+                  OutputStream output = null;
+                  try {
+                      byte[] bytes = Base64.decode(base64Data, Base64.DEFAULT);
+                      if (android.os.Build.VERSION.SDK_INT >= 29) {
+                          ContentValues values = new ContentValues();
+                          values.put(MediaStore.Downloads.DISPLAY_NAME, filename);
+                          values.put(MediaStore.Downloads.MIME_TYPE, mimeType);
+                          values.put(MediaStore.Downloads.RELATIVE_PATH, android.os.Environment.DIRECTORY_DOWNLOADS);
+                          values.put(MediaStore.Downloads.IS_PENDING, 1);
+                          Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                          if (uri == null) throw new IllegalStateException("Could not create Downloads entry.");
+                          output = getContentResolver().openOutputStream(uri);
+                          if (output == null) throw new IllegalStateException("Could not open Downloads file.");
+                          output.write(bytes);
+                          output.flush();
+                          output.close();
+                          output = null;
+                          ContentValues ready = new ContentValues();
+                          ready.put(MediaStore.Downloads.IS_PENDING, 0);
+                          getContentResolver().update(uri, ready, null, null);
+                      } else {
+                          File directory = android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS);
+                          if (!directory.exists() && !directory.mkdirs()) throw new IllegalStateException("Could not create Downloads folder.");
+                          File file = new File(directory, filename);
+                          output = new FileOutputStream(file);
+                          output.write(bytes);
+                          output.flush();
+                          output.close();
+                          output = null;
+                      }
+                      Toast.makeText(this, "Saved to Downloads: " + filename, Toast.LENGTH_LONG).show();
+                      android.util.Log.i("WebAppStudioDownload", "Saved " + bytes.length + " bytes to Downloads/" + filename);
+                  } catch (Exception error) {
+                      android.util.Log.e("WebAppStudioDownload", "Blob download failed", error);
+                      Toast.makeText(this, "Download failed: " + error.getMessage(), Toast.LENGTH_LONG).show();
+                  } finally {
+                      if (output != null) try { output.close(); } catch (Exception ignored) { }
+                  }
+              }
+          """
+          java_code = java_code.rstrip()
+          class_close = java_code.rfind("}")
+          if class_close < 0:
+              raise SystemExit("ERROR: Could not locate MainActivity class closing brace for native download helpers.")
+          java_code = java_code[:class_close] + download_helpers + "\n" + java_code[class_close:]
 
           (java_dir / "MainActivity.java").write_text(
               java_code,
