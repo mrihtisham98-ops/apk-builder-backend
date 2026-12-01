@@ -1002,7 +1002,7 @@ jobs:
                               StringBuilder content = new StringBuilder();
                               if (text != null && !text.isEmpty()) content.append(text);
                               if (url != null && !url.isEmpty()) {
-                                  if (content.length() > 0) content.append("\\n");
+                                  if (content.length() > 0) content.append((char) 10);
                                   content.append(url);
                               }
                               Intent sendIntent = new Intent(Intent.ACTION_SEND);
