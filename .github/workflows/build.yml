@@ -1,6 +1,6 @@
 name: Build Real APK
 
-run-name: Build ${{ github.event.client_payload.buildType == 'aab' && 'AAB' || 'APK' }} ${{ github.event.client_payload.buildId }}
+run-name: Build APK ${{ github.event.client_payload.buildId }}
 
 on:
   repository_dispatch:
@@ -30,7 +30,6 @@ jobs:
         env:
           BUILD_ID: ${{ github.event.client_payload.buildId }}
           DOWNLOAD_URL: ${{ github.event.client_payload.downloadUrl }}
-          ICON_DOWNLOAD_URL: ${{ github.event.client_payload.iconDownloadUrl }}
           CONFIG_JSON: ${{ toJson(github.event.client_payload.config) }}
         run: |
           python3 - <<'PY'
@@ -142,34 +141,11 @@ jobs:
           if not (project_dir / "index.html").is_file():
               raise SystemExit("ERROR: ZIP extraction did not produce project/index.html.")
 
-          # Download the separately uploaded launcher icon when one was
-          # selected in the Studio. Keep it outside project/ so the existing
-          # Android icon detector can resolve the configured iconPath.
-          icon_download_url = os.environ.get("ICON_DOWNLOAD_URL", "").strip()
-          icon_path = config.get("iconPath")
-          if icon_download_url:
-              if not isinstance(icon_path, str) or not icon_path.startswith("app-icon."):
-                  raise SystemExit("ERROR: R2 icon URL was provided without a valid iconPath.")
-              icon_destination = source_dir / icon_path
-              print("Downloading custom launcher icon from Cloudflare R2...")
-              icon_request = urllib.request.Request(
-                  icon_download_url,
-                  headers={"User-Agent": "Web-App-Studio-APK-Builder"}
-              )
-              with urllib.request.urlopen(icon_request, timeout=60) as response:
-                  icon_bytes = response.read(10 * 1024 * 1024 + 1)
-              if not icon_bytes or len(icon_bytes) > 10 * 1024 * 1024:
-                  raise SystemExit("ERROR: R2 launcher icon is empty or exceeds 10 MB.")
-              icon_destination.write_bytes(icon_bytes)
-              print("R2 launcher icon downloaded:", icon_destination, len(icon_bytes), "bytes")
-          elif icon_path:
-              raise SystemExit("ERROR: Icon path was configured but no R2 icon download URL was provided.")
-
           build_config = {
               "buildId": build_id,
               "appName": str(config.get("appName") or "App")[:60],
               "packageName": config.get("packageName") or "com.example.app",
-              "iconPath": icon_path
+              "iconPath": config.get("iconPath")
           }
 
           (source_dir / "build-config.json").write_text(
@@ -197,7 +173,7 @@ jobs:
           java-version: '17'
 
       - name: Install Python Image Support
-        run: pip install Pillow cryptography
+        run: pip install Pillow
 
       - name: Set up Gradle Cache
         uses: gradle/actions/setup-gradle@v4
@@ -399,6 +375,41 @@ jobs:
           print("SUCCESS: All uploaded project files are present in APK assets.")
           print("==========================================================")
 
+          # =====================================================
+          # WEB APP STUDIO AUTOMATIC NATIVE FEATURE DETECTION
+          # =====================================================
+          feature_sources = []
+          for candidate in assets.rglob("*"):
+              if not candidate.is_file():
+                  continue
+              if candidate.name.lower() in {"notification.js", "splash-screen.js"}:
+                  continue
+              if candidate.suffix.lower() not in {".html", ".js", ".mjs", ".css"}:
+                  continue
+              try:
+                  feature_sources.append(candidate.read_text(encoding="utf-8", errors="ignore"))
+              except Exception:
+                  pass
+          app_source = "\n".join(feature_sources)
+          feature_patterns = {
+              "notifications": [r"AppNotifications\s*\.\s*(?:show|requestPermission)", r"showAppNotification\s*\(", r"AndroidNotifications\s*\."],
+              "camera": [r"getUserMedia\s*\(\s*\{[^}]*\bvideo\s*:", r"AndroidCamera\s*\.", r"capture=.{0,20}camera"],
+              "microphone": [r"getUserMedia\s*\(\s*\{[^}]*\baudio\s*:", r"AndroidMicrophone\s*\.", r"MediaRecorder\s*\("],
+              "location": [r"navigator\s*\.\s*geolocation", r"AndroidLocation\s*\."],
+              "vibration": [r"navigator\s*\.\s*vibrate", r"AndroidVibration\s*\."],
+              "gallery": [r"<input[^>]+type=[\"']file", r"AndroidGallery\s*\."],
+          }
+          detected_features = []
+          for feature, patterns in feature_patterns.items():
+              if any(re.search(pattern, app_source, re.IGNORECASE | re.DOTALL) for pattern in patterns):
+                  detected_features.append(feature)
+          print("========== AUTOMATIC NATIVE FEATURE REPORT ==========")
+          print("Detected features:", ", ".join(detected_features) if detected_features else "None")
+          print("Notification native bridge:", "ENABLED" if "notifications" in detected_features else "NOT REQUIRED")
+          print("Camera/microphone/location:", "DETECTED — runtime bridge integration pending" if any(x in detected_features for x in ("camera", "microphone", "location")) else "NOT REQUIRED")
+          print("Gallery:", "WebView system file picker available" if "gallery" in detected_features else "NOT REQUIRED")
+          print("=====================================================")
+
           # Create Android manifest.
           android_ns = "http://schemas.android.com/apk/res/android"
           ET.register_namespace("android", android_ns)
@@ -406,18 +417,19 @@ jobs:
           manifest = ET.Element("manifest")
           manifest.set("package", package_name)
 
-          # Native permissions are included automatically; Android still
-          # obtains user consent at runtime for protected features.
-          for permission_name in (
-              "android.permission.INTERNET",
-              "android.permission.CAMERA",
-              "android.permission.RECORD_AUDIO",
-              "android.permission.ACCESS_COARSE_LOCATION",
-              "android.permission.ACCESS_FINE_LOCATION",
-              "android.permission.POST_NOTIFICATIONS",
-          ):
-              permission = ET.SubElement(manifest, "uses-permission")
-              permission.set(f"{{{android_ns}}}name", permission_name)
+          permission = ET.SubElement(manifest, "uses-permission")
+          permission.set(
+              f"{{{android_ns}}}name",
+              "android.permission.INTERNET"
+          )
+
+          if "notifications" in detected_features:
+              notification_permission = ET.SubElement(manifest, "uses-permission")
+              notification_permission.set(
+                  f"{{{android_ns}}}name",
+                  "android.permission.POST_NOTIFICATIONS"
+              )
+              print("Added Android permission: POST_NOTIFICATIONS")
 
           application = ET.SubElement(manifest, "application")
           application.set(f"{{{android_ns}}}label", app_name)
@@ -470,77 +482,91 @@ jobs:
 
           icon_file = None
 
-          # 1. Try the configured path in both the build root and project root.
-          # R2 icon downloads are normally placed beside build-config.json,
-          # but older/alternate packaging flows may place the icon in project/.
+          # 1. First try the exact iconPath from build-config.json.
           if icon_path and isinstance(icon_path, str):
-              configured_candidates = [
-                  (source / icon_path).resolve(),
-                  (project / icon_path).resolve(),
-                  (project / Path(icon_path).name).resolve()
-              ]
+              configured_file = (source / icon_path).resolve()
               source_resolved = source.resolve()
-              for configured_file in configured_candidates:
-                  try:
-                      configured_file.relative_to(source_resolved)
-                  except ValueError:
-                      raise SystemExit("ERROR: Icon path is outside build directory.")
-                  if configured_file.is_file() and configured_file.suffix.lower() in supported_extensions:
-                      icon_file = configured_file
-                      print("Icon found using configured path:", icon_file)
-                      break
-                  else:
-                      print("Configured icon candidate not found:", configured_file)
 
-          # 2. Search standard icon names in both locations.
+              try:
+                  configured_file.relative_to(source_resolved)
+              except ValueError:
+                  raise SystemExit(
+                      "ERROR: Icon path is outside build directory."
+                  )
+
+              if configured_file.is_file():
+                  icon_file = configured_file
+                  print("Icon found using iconPath:", icon_file)
+
+              else:
+                  print("Configured iconPath file not found.")
+
+          # 2. Search common icon filenames if iconPath is missing.
           if icon_file is None:
               preferred_names = [
-                  "app-icon.png", "app-icon.jpg", "app-icon.jpeg", "app-icon.webp",
-                  "app_icon.png", "app_icon.jpg", "icon.png", "icon.jpg",
-                  "icon.jpeg", "icon.webp", "launcher.png", "launcher.jpg",
-                  "launcher.webp", "logo.png", "logo.jpg", "logo.jpeg", "logo.webp"
+                  "app-icon.png",
+                  "app-icon.jpg",
+                  "app-icon.jpeg",
+                  "app-icon.webp",
+                  "app_icon.png",
+                  "app_icon.jpg",
+                  "icon.png",
+                  "icon.jpg",
+                  "icon.jpeg",
+                  "icon.webp",
+                  "launcher.png",
+                  "launcher.jpg",
+                  "launcher.webp"
               ]
-              search_roots = [source, project]
-              for search_root in search_roots:
-                  for filename in preferred_names:
-                      candidate = search_root / filename
-                      if candidate.is_file():
-                          icon_file = candidate
-                          print("Icon found by standard filename:", candidate)
-                          break
-                  if icon_file is not None:
+
+              for filename in preferred_names:
+                  candidate = source / filename
+
+                  if candidate.is_file():
+                      icon_file = candidate
+                      print("Icon found using filename:", candidate)
                       break
 
-          # 3. Last-resort image discovery across the complete build input,
-          # including project/. Prefer a unique icon/logo/launcher-named image.
+          # 3. Search uploaded image files outside the project folder.
           if icon_file is None:
               image_candidates = []
+
               for candidate in source.rglob("*"):
-                  if not candidate.is_file() or candidate.name == "build-config.json":
+                  if not candidate.is_file():
                       continue
+
+                  if "project" in candidate.relative_to(source).parts:
+                      continue
+
+                  if candidate.name == "build-config.json":
+                      continue
+
                   if candidate.suffix.lower() in supported_extensions:
                       image_candidates.append(candidate)
 
               named_candidates = [
                   item for item in image_candidates
-                  if any(token in item.stem.lower() for token in ("icon", "launcher", "logo"))
+                  if "icon" in item.stem.lower()
+                  or "launcher" in item.stem.lower()
+                  or "logo" in item.stem.lower()
               ]
-              print("Image candidates found:", [p.relative_to(source).as_posix() for p in image_candidates[:50]])
 
               if len(named_candidates) == 1:
                   icon_file = named_candidates[0]
+
               elif len(image_candidates) == 1:
                   icon_file = image_candidates[0]
+
               elif len(named_candidates) > 1:
                   raise SystemExit(
-                      "ERROR: Multiple possible icon images found: "
-                      + ", ".join(p.relative_to(source).as_posix() for p in named_candidates[:20])
-                      + ". Keep one clearly named app icon or set iconPath correctly."
+                      "ERROR: Multiple possible icon images found. "
+                      "Please provide a clear iconPath in build-config.json."
                   )
+
               elif len(image_candidates) > 1:
                   raise SystemExit(
-                      "ERROR: Multiple images found and no clear app icon could be identified. "
-                      "Set iconPath to the intended logo image."
+                      "ERROR: Multiple images found and no clear app icon "
+                      "could be identified."
                   )
 
           icon_enabled = False
@@ -681,185 +707,188 @@ jobs:
 
               print("LAUNCHER ICON VERIFICATION PASSED.")
 
-          # Native WebView bridge: runtime permissions, file picker, notifications,
-          # HTTP downloads and Blob/data-URL downloads (for example PKCS12 keys).
+          # Create MainActivity with Android WebView file picker support.
+          # FIX 1: WebViewAssetLoader is used so woff2 fonts load correctly
+          # and Font Awesome icons render properly. file:// URLs block
+          # cross-origin font loading on Android 7+ which causes invisible
+          # but clickable icons.
           java_code = f'''package {package_name};
-          import android.app.*;
-          import android.os.*;
-          import android.content.*;
-          import android.content.pm.PackageManager;
+
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.content.Intent;
           import android.net.Uri;
-          import android.provider.OpenableColumns;
-          import android.webkit.*;
-          import android.view.*;
-          import android.widget.Toast;
-          import android.util.Base64;
-          import java.io.*;
-          import java.util.*;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import android.webkit.WebChromeClient;
+          import android.webkit.WebSettings;
+          import android.webkit.ValueCallback;
+          import android.webkit.WebResourceRequest;
+          import android.webkit.WebResourceResponse;
+          import android.content.ActivityNotFoundException;
+
           import androidx.webkit.WebViewAssetLoader;
 
           public class MainActivity extends Activity {{
-            private WebView webView;
-            private ValueCallback<Uri[]> filePathCallback;
-            private static final int PICK_FILE=1001, SAVE_FILE=1002, WEB_PERMISSION=1003, NOTIFY_PERMISSION=1004;
-            private PermissionRequest pendingRequest;
-            private String[] pendingResources;
-            private byte[] saveBytes;
-            private String saveName="download.bin", saveMime="application/octet-stream";
-            private GeolocationPermissions.Callback geoCallback;
-            private String geoOrigin;
+              private WebView webView;
+              private ValueCallback<Uri[]> filePathCallback;
+              private static final int FILE_CHOOSER_REQUEST_CODE = 1001;
 
-            @Override public void onCreate(Bundle state) {{
-              super.onCreate(state);
-              webView=new WebView(this);
-              WebSettings ws=webView.getSettings();
-              ws.setJavaScriptEnabled(true); ws.setDomStorageEnabled(true);
-              ws.setAllowFileAccess(true); ws.setAllowContentAccess(true); ws.setGeolocationEnabled(true);
-              WebViewAssetLoader loader=new WebViewAssetLoader.Builder()
-                .addPathHandler("/assets/",new WebViewAssetLoader.AssetsPathHandler(this)).build();
-              webView.setWebViewClient(new WebViewClient() {{
-                @Override public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {{ return loader.shouldInterceptRequest(r.getUrl()); }}
-                @Override public void onPageFinished(WebView v,String url) {{
-                  super.onPageFinished(v,url);
-                  v.evaluateJavascript("(function(){{if(window.__wasSaveHook)return;window.__wasSaveHook=1;document.addEventListener('click',function(e){{var a=e.target.closest&&e.target.closest('a[download]');if(!a)return;var u=a.href||'';if(!u.startsWith('blob:')&&!u.startsWith('data:'))return;e.preventDefault();fetch(u).then(r=>r.blob()).then(b=>{{var f=new FileReader();f.onload=()=>AndroidFile.saveBase64File(String(f.result).split(',')[1],a.download||'download.bin',b.type||'application/octet-stream');f.readAsDataURL(b)}}).catch(x=>console.error(x))}},true)}})();",null);
-                }}
-              }});
-              webView.addJavascriptInterface(new FileBridge(),"AndroidFile");
-              webView.addJavascriptInterface(new NotificationsBridge(),"AndroidNotifications");
-              webView.setWebChromeClient(new WebChromeClient() {{
-                @Override public boolean onConsoleMessage(ConsoleMessage m) {{ android.util.Log.e("WASWebView",m.message()+" "+m.sourceId()+":"+m.lineNumber()); return true; }}
-                @Override public void onPermissionRequest(PermissionRequest r) {{ runOnUiThread(()->handlePermission(r)); }}
-                @Override public void onPermissionRequestCanceled(PermissionRequest r) {{ if(pendingRequest==r){{pendingRequest=null;pendingResources=null;}} }}
-                @Override public void onGeolocationPermissionsShowPrompt(String origin,GeolocationPermissions.Callback cb) {{
-                  geoCallback=cb; geoOrigin=origin;
-                  if(Build.VERSION.SDK_INT<23 || checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION)==PackageManager.PERMISSION_GRANTED || checkSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION)==PackageManager.PERMISSION_GRANTED) {{ cb.invoke(origin,true,false); geoCallback=null; }}
-                  else requestPermissions(new String[]{{android.Manifest.permission.ACCESS_FINE_LOCATION,android.Manifest.permission.ACCESS_COARSE_LOCATION}},WEB_PERMISSION);
-                }}
-                @Override public boolean onShowFileChooser(WebView v,ValueCallback<Uri[]> cb,FileChooserParams params) {{
-                  if(filePathCallback!=null)filePathCallback.onReceiveValue(null); filePathCallback=cb;
-                  try{{startActivityForResult(params.createIntent(),PICK_FILE);return true;}}catch(Exception e){{filePathCallback=null;return false;}}
-                }}
-              }});
-              webView.setDownloadListener((url,ua,disposition,mime,size)->{{
-                try{{ if(url!=null&&(url.startsWith("https://")||url.startsWith("http://"))){{
-                  DownloadManager.Request req=new DownloadManager.Request(Uri.parse(url));
-                  req.setTitle(URLUtil.guessFileName(url,disposition,mime)); req.setMimeType(mime);
-                  req.addRequestHeader("User-Agent",ua); req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
-                  req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS,URLUtil.guessFileName(url,disposition,mime));
-                  ((DownloadManager)getSystemService(DOWNLOAD_SERVICE)).enqueue(req);
-                  Toast.makeText(this,"Download started. Check Downloads.",Toast.LENGTH_SHORT).show();
-                }}}}catch(Exception e){{Toast.makeText(this,"Download failed: "+e.getMessage(),Toast.LENGTH_LONG).show();}}
-              }});
-              setContentView(webView);
-              webView.loadUrl("https://appassets.androidplatform.net/assets/index.html");
-              ensureNotificationChannel();
-              askNotificationPermission();
-            }}
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {{
+                  super.onCreate(savedInstanceState);
 
-            private void handlePermission(PermissionRequest r) {{
-              String host=r.getOrigin()==null?"":r.getOrigin().getHost();
-              if(!"appassets.androidplatform.net".equals(host)){{r.deny();return;}}
-              ArrayList<String> nativePerms=new ArrayList<>(), resources=new ArrayList<>();
-              for(String x:r.getResources()){{
-                if(PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(x)){{nativePerms.add(android.Manifest.permission.CAMERA);resources.add(x);}}
-                else if(PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(x)){{nativePerms.add(android.Manifest.permission.RECORD_AUDIO);resources.add(x);}}
+                  webView = new WebView(this);
+
+                  WebSettings settings = webView.getSettings();
+                  settings.setJavaScriptEnabled(true);
+                  settings.setDomStorageEnabled(true);
+                  settings.setAllowFileAccess(true);
+                  settings.setAllowContentAccess(true);
+
+                  final WebViewAssetLoader assetLoader = new WebViewAssetLoader.Builder()
+                      .addPathHandler("/assets/", new WebViewAssetLoader.AssetsPathHandler(this))
+                      .build();
+
+                  webView.setWebViewClient(new WebViewClient() {{
+                      @Override
+                      public WebResourceResponse shouldInterceptRequest(
+                              WebView view, WebResourceRequest request) {{
+                          return assetLoader.shouldInterceptRequest(request.getUrl());
+                      }}
+                  }});
+
+                  webView.setWebChromeClient(new WebChromeClient() {{
+                      @Override
+                      public boolean onConsoleMessage(android.webkit.ConsoleMessage consoleMessage) {{
+                          android.util.Log.e("WebAppStudioWebView",
+                              consoleMessage.message() + " -- " +
+                              consoleMessage.sourceId() + ":" +
+                              consoleMessage.lineNumber());
+                          return true;
+                      }}
+
+                      @Override
+                      public boolean onShowFileChooser(
+                              WebView webView,
+                              ValueCallback<Uri[]> filePathCallback,
+                              FileChooserParams fileChooserParams) {{
+
+                          if (MainActivity.this.filePathCallback != null) {{
+                              MainActivity.this.filePathCallback.onReceiveValue(null);
+                              MainActivity.this.filePathCallback = null;
+                          }}
+
+                          MainActivity.this.filePathCallback = filePathCallback;
+
+                          try {{
+                              Intent intent = fileChooserParams.createIntent();
+                              startActivityForResult(
+                                  intent,
+                                  FILE_CHOOSER_REQUEST_CODE
+                              );
+                              return true;
+                          }} catch (ActivityNotFoundException exception) {{
+                              MainActivity.this.filePathCallback = null;
+                              return false;
+                          }}
+                      }}
+                  }});
+
+                  webView.loadUrl("https://appassets.androidplatform.net/assets/index.html");
+                  setContentView(webView);
               }}
-              if(resources.isEmpty()){{r.deny();return;}}
-              ArrayList<String> missing=new ArrayList<>();
-              for(String x:nativePerms)if(Build.VERSION.SDK_INT>=23&&checkSelfPermission(x)!=PackageManager.PERMISSION_GRANTED)missing.add(x);
-              if(missing.isEmpty()){{r.grant(resources.toArray(new String[0]));return;}}
-              pendingRequest=r; pendingResources=resources.toArray(new String[0]);
-              requestPermissions(missing.toArray(new String[0]),WEB_PERMISSION);
-            }}
 
-            private void askNotificationPermission() {{
-              if(Build.VERSION.SDK_INT>=33){{
-                SharedPreferences pref=getSharedPreferences("was_native",MODE_PRIVATE);
-                if(!pref.getBoolean("notification_prompted",false)){{
-                  pref.edit().putBoolean("notification_prompted",true).apply();
-                  if(checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED)
-                    requestPermissions(new String[]{{android.Manifest.permission.POST_NOTIFICATIONS}},NOTIFY_PERMISSION);
-                }}
-              }}
-            }}
+              @Override
+              protected void onActivityResult(
+                      int requestCode,
+                      int resultCode,
+                      Intent data) {{
+                  super.onActivityResult(requestCode, resultCode, data);
 
-            private static final String NOTIFICATION_CHANNEL_ID = "web_app_studio_default";
+                  if (requestCode == FILE_CHOOSER_REQUEST_CODE) {{
+                      if (filePathCallback == null) {{
+                          return;
+                      }}
 
-            private void ensureNotificationChannel() {{
-              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {{
-                NotificationManager manager = (NotificationManager)getSystemService(NOTIFICATION_SERVICE);
-                if (manager != null && manager.getNotificationChannel(NOTIFICATION_CHANNEL_ID) == null) {{
-                  NotificationChannel channel = new NotificationChannel(
-                    NOTIFICATION_CHANNEL_ID, "App notifications", NotificationManager.IMPORTANCE_DEFAULT);
-                  channel.setDescription("Notifications sent by this app");
-                  manager.createNotificationChannel(channel);
-                }}
-              }}
-            }}
+                      Uri[] results = null;
 
-            private class NotificationsBridge {{
-              @JavascriptInterface public void show(String title, String message) {{
-                runOnUiThread(() -> {{
-                  try {{
-                    if (Build.VERSION.SDK_INT >= 33 &&
-                        checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {{
-                      Toast.makeText(MainActivity.this, "Please allow Notifications in Android app settings.", Toast.LENGTH_LONG).show();
-                      return;
-                    }}
-                    ensureNotificationChannel();
-                    Notification.Builder builder;
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {{
-                      builder = new Notification.Builder(MainActivity.this, NOTIFICATION_CHANNEL_ID);
-                    }} else {{
-                      builder = new Notification.Builder(MainActivity.this);
-                    }}
-                    builder.setSmallIcon(android.R.drawable.ic_dialog_info)
-                      .setContentTitle(title == null || title.trim().isEmpty() ? "App notification" : title)
-                      .setContentText(message == null ? "" : message)
-                      .setAutoCancel(true);
-                    NotificationManager manager = (NotificationManager)getSystemService(NOTIFICATION_SERVICE);
-                    if (manager != null) manager.notify((int)(System.currentTimeMillis() & 0x7fffffff), builder.build());
-                  }} catch (Exception e) {{
-                    Toast.makeText(MainActivity.this, "Notification failed: " + e.getMessage(), Toast.LENGTH_LONG).show();
+                      if (resultCode == Activity.RESULT_OK && data != null) {{
+                          results = WebChromeClient.FileChooserParams.parseResult(
+                              resultCode,
+                              data
+                          );
+                      }}
+
+                      filePathCallback.onReceiveValue(results);
+                      filePathCallback = null;
                   }}
-                }});
               }}
-            }}
 
-            private class FileBridge {{
-              @JavascriptInterface public void saveBase64File(String data,String name,String mime) {{
-                runOnUiThread(()->{{try{{
-                  saveBytes=Base64.decode(data,Base64.DEFAULT);
-                  saveName=(name==null||name.trim().isEmpty())?"download.bin":name.replaceAll("[^A-Za-z0-9._ -]","_");
-                  saveMime=(mime==null||mime.isEmpty())?"application/octet-stream":mime;
-                  Intent i=new Intent(Intent.ACTION_CREATE_DOCUMENT); i.addCategory(Intent.CATEGORY_OPENABLE);
-                  i.setType(saveMime); i.putExtra(Intent.EXTRA_TITLE,saveName); startActivityForResult(i,SAVE_FILE);
-                }}catch(Exception e){{Toast.makeText(MainActivity.this,"Could not prepare file: "+e.getMessage(),Toast.LENGTH_LONG).show();}}}});
+              @Override
+              public void onBackPressed() {{
+                  if (webView != null && webView.canGoBack()) {{
+                      webView.goBack();
+                  }} else {{
+                      super.onBackPressed();
+                  }}
               }}
-            }}
-
-            @Override public void onRequestPermissionsResult(int code,String[] perms,int[] results) {{
-              super.onRequestPermissionsResult(code,perms,results);
-              if(code==WEB_PERMISSION){{
-                if(geoCallback!=null){{boolean ok=false;for(int i=0;i<perms.length;i++)if((perms[i].equals(android.Manifest.permission.ACCESS_FINE_LOCATION)||perms[i].equals(android.Manifest.permission.ACCESS_COARSE_LOCATION))&&results[i]==PackageManager.PERMISSION_GRANTED)ok=true;geoCallback.invoke(geoOrigin,ok,false);geoCallback=null;}}
-                if(pendingRequest!=null){{boolean ok=true;for(int x:results)if(x!=PackageManager.PERMISSION_GRANTED)ok=false;if(ok)pendingRequest.grant(pendingResources);else pendingRequest.deny();pendingRequest=null;pendingResources=null;}}
-              }}
-            }}
-
-            @Override protected void onActivityResult(int code,int result,Intent data) {{
-              super.onActivityResult(code,result,data);
-              if(code==PICK_FILE){{if(filePathCallback!=null){{Uri[] out=(result==RESULT_OK&&data!=null)?WebChromeClient.FileChooserParams.parseResult(result,data):null;filePathCallback.onReceiveValue(out);filePathCallback=null;}}}}
-              else if(code==SAVE_FILE){{
-                if(result==RESULT_OK&&data!=null&&data.getData()!=null&&saveBytes!=null){{
-                  try(OutputStream os=getContentResolver().openOutputStream(data.getData())){{os.write(saveBytes);os.flush();Toast.makeText(this,"File saved successfully.",Toast.LENGTH_LONG).show();}}
-                  catch(Exception e){{Toast.makeText(this,"Save failed: "+e.getMessage(),Toast.LENGTH_LONG).show();}}
-                }} saveBytes=null;
-              }}
-            }}
-            @Override public void onBackPressed(){{if(webView!=null&&webView.canGoBack())webView.goBack();else super.onBackPressed();}}
           }}
           '''
-          (java_dir / "MainActivity.java").write_text(java_code, encoding="utf-8")
+
+          if "notifications" in detected_features:
+              java_code = java_code.replace(
+                  'import android.webkit.WebView;\n',
+                  'import android.webkit.WebView;\n'
+              )
+              java_code = java_code.replace(
+                  '                  webView.loadUrl("https://appassets.androidplatform.net/assets/index.html");',
+                  '                  webView.addJavascriptInterface(new NotificationBridge(), "AndroidNotifications");\n'
+                  '                  webView.loadUrl("https://appassets.androidplatform.net/assets/index.html");'
+              )
+              bridge_class = """              private static final int WAS_NOTIFICATION_PERMISSION_REQUEST = 7301;
+              private class NotificationBridge {
+                  @android.webkit.JavascriptInterface
+                  public boolean show(String title, String message) {
+                      runOnUiThread(() -> showNativeNotification(title, message));
+                      return true;
+                  }
+                  @android.webkit.JavascriptInterface
+                  public boolean requestPermission() {
+                      runOnUiThread(() -> {
+                          if (android.os.Build.VERSION.SDK_INT >= 33 && MainActivity.this.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                              MainActivity.this.requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, WAS_NOTIFICATION_PERMISSION_REQUEST);
+                          }
+                      });
+                      return true;
+                  }
+              }
+              private void showNativeNotification(String title, String message) {
+                  if (android.os.Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                      requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, WAS_NOTIFICATION_PERMISSION_REQUEST);
+                      return;
+                  }
+                  String channelId = "web_app_notifications";
+                  android.app.NotificationManager manager = (android.app.NotificationManager) getSystemService(android.content.Context.NOTIFICATION_SERVICE);
+                  if (android.os.Build.VERSION.SDK_INT >= 26) {
+                      manager.createNotificationChannel(new android.app.NotificationChannel(channelId, "App notifications", android.app.NotificationManager.IMPORTANCE_DEFAULT));
+                  }
+                  android.app.Notification.Builder builder = android.os.Build.VERSION.SDK_INT >= 26 ? new android.app.Notification.Builder(this, channelId) : new android.app.Notification.Builder(this);
+                  builder.setSmallIcon(android.R.drawable.ic_dialog_info).setContentTitle(title == null || title.isEmpty() ? "Notification" : title).setContentText(message == null ? "" : message).setAutoCancel(true);
+                  manager.notify((int)(System.currentTimeMillis() & 0x7fffffff), builder.build());
+              }
+          """
+              java_code = java_code.replace(
+                  '              @Override\n              protected void onActivityResult(',
+                  bridge_class + '              @Override\n              protected void onActivityResult(',
+                  1
+              )
+              print("Native NotificationBridge generated and registered.")
+
+          (java_dir / "MainActivity.java").write_text(
+              java_code,
+              encoding="utf-8"
+          )
 
           print("Project files copied successfully.")
           print("App:", app_name)
@@ -1737,142 +1766,153 @@ jobs:
       # locally. The user-supplied index.html remains unchanged in
       # the repository; only the APK assets copy is updated here.
       # ============================================================
-      - name: Embed Font Awesome CSS and Fonts Directly into APK HTML
+      - name: Bundle Font Awesome CSS and Fonts Locally
         run: |
           set -euo pipefail
-          python3 - <<'PYFA'
+          python3 - <<'PY'
           from pathlib import Path
-          from urllib.parse import unquote
+          from urllib.parse import urljoin, urlsplit, unquote
+          from urllib.request import Request, urlopen
           from html import unescape
-          import base64
           import re
 
-          ASSETS = Path("myapp/app/src/main/assets").resolve()
+          ASSETS = Path("myapp/app/src/main/assets")
           INDEX = ASSETS / "index.html"
-          VENDOR = ASSETS / "_offline_vendor"
+          CSS_URL = "https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css"
+          CSS_PATH = ASSETS / "_offline_vendor/fontawesome/css/all.min.css"
+          FONT_DIR = ASSETS / "_offline_vendor/fontawesome/webfonts"
 
           if not INDEX.is_file():
-              raise SystemExit("ERROR: APK index.html is missing before Font Awesome embedding.")
+              raise SystemExit("ERROR: APK index.html is missing before Font Awesome bundling.")
 
-          # Find the actual locally bundled Font Awesome stylesheet. Do not
-          # depend on one particular URL/report schema or filename.
-          css_candidates = []
-          if VENDOR.is_dir():
-              for candidate in VENDOR.rglob("*.css"):
-                  try:
-                      data = candidate.read_text(encoding="utf-8", errors="ignore")
-                  except OSError:
-                      continue
-                  low = data.lower()
-                  if (".fa-solid" in low or ".fas{" in low or ".fa{" in low) and (
-                      "@font-face" in low or "font awesome" in low or "fontawesome" in low
-                  ):
-                      css_candidates.append((candidate, data))
+          headers = {
+              "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36",
+              "Accept": "text/css,*/*;q=0.8",
+              "Accept-Encoding": "identity",
+          }
 
-          # Also inspect any locally rewritten stylesheet paths referenced by HTML.
-          html = INDEX.read_text(encoding="utf-8")
-          for href in re.findall(r'<link\b[^>]*href\s*=\s*["\']([^"\']+)["\'][^>]*>', html, re.I):
-              value = unescape(href).split("?", 1)[0].split("#", 1)[0]
-              if value.startswith(("http://", "https://", "//", "data:")):
+          def download(url):
+              request = Request(url, headers=headers)
+              with urlopen(request, timeout=45) as response:
+                  return response.read(), response.headers.get("Content-Type", "")
+
+          print("Downloading Font Awesome 6.4.0 stylesheet...")
+          try:
+              css_bytes, content_type = download(CSS_URL)
+          except Exception as exc:
+              raise SystemExit("ERROR: Could not download Font Awesome CSS: " + str(exc))
+
+          try:
+              css_text = css_bytes.decode("utf-8")
+          except UnicodeDecodeError:
+              css_text = css_bytes.decode("latin-1")
+
+          if "Font Awesome" not in css_text and "fontawesome" not in css_text.lower():
+              raise SystemExit("ERROR: Downloaded stylesheet does not look like Font Awesome CSS.")
+
+          FONT_URL_RE = re.compile(
+              r"""url\(\s*(?P<quote>["']?)(?P<url>[^)'"]+)(?P=quote)\s*\)""",
+              re.IGNORECASE,
+          )
+          allowed_exts = {".woff2", ".woff", ".ttf", ".otf", ".eot"}
+          downloaded = {}
+
+          FONT_DIR.mkdir(parents=True, exist_ok=True)
+          for match in FONT_URL_RE.finditer(css_text):
+              raw_url = match.group("url").strip()
+              if not raw_url or raw_url.startswith("data:"):
                   continue
-              candidate = (INDEX.parent / unquote(value)).resolve()
+
+              absolute_url = urljoin(CSS_URL, raw_url)
+              ext = Path(urlsplit(absolute_url).path).suffix.lower()
+              if ext not in allowed_exts:
+                  continue
+
+              if absolute_url in downloaded:
+                  continue
+
+              filename = unquote(Path(urlsplit(absolute_url).path).name)
+              if not filename:
+                  continue
+
               try:
-                  candidate.relative_to(ASSETS)
-              except ValueError:
-                  continue
-              if candidate.is_file() and candidate.suffix.lower() == ".css":
-                  try:
-                      data = candidate.read_text(encoding="utf-8", errors="ignore")
-                  except OSError:
-                      continue
-                  low = data.lower()
-                  if ".fa" in low and ("@font-face" in low or "font awesome" in low):
-                      css_candidates.append((candidate, data))
+                  data, _mime = download(absolute_url)
+                  if not data:
+                      raise RuntimeError("empty response")
+                  destination = FONT_DIR / filename
+                  destination.write_bytes(data)
+                  downloaded[absolute_url] = filename
+                  print("Downloaded font:", filename, len(data), "bytes")
+              except Exception as exc:
+                  print("WARNING: Font download failed:", absolute_url, str(exc))
 
-          # De-duplicate and prefer all.min.css when available.
-          unique = {}
-          for path, data in css_candidates:
-              unique[str(path)] = (path, data)
-          css_candidates = list(unique.values())
-          if not css_candidates:
-              print("WARNING: No recognizable local Font Awesome CSS found; leaving app styles untouched.")
-              print("Font Awesome embedding skipped safely; build will continue.")
-          else:
-              css_path, css = next(
-                  (item for item in css_candidates if "all.min" in item[0].name.lower()),
-                  css_candidates[0]
+          woff2_count = sum(1 for name in downloaded.values() if name.lower().endswith(".woff2"))
+          if woff2_count == 0:
+              raise SystemExit(
+                  "ERROR: Font Awesome stylesheet downloaded, but no .woff2 font could be saved."
               )
 
-              font_exts = {".woff2": "font/woff2", ".woff": "font/woff",
-                           ".ttf": "font/ttf", ".otf": "font/otf",
-                           ".eot": "application/vnd.ms-fontobject"}
-              embedded = set()
-              missing = []
+          def rewrite_font_url(match):
+              raw_url = match.group("url").strip()
+              absolute_url = urljoin(CSS_URL, raw_url)
+              filename = downloaded.get(absolute_url)
+              if not filename:
+                  return match.group(0)
+              return 'url("../webfonts/' + filename + '")'
 
-              url_re = re.compile(r"url\(\s*(?P<q>['\"]?)(?P<url>[^)'\"]+)(?P=q)\s*\)", re.I)
+          css_text = FONT_URL_RE.sub(rewrite_font_url, css_text)
+          CSS_PATH.parent.mkdir(parents=True, exist_ok=True)
+          CSS_PATH.write_text(css_text, encoding="utf-8")
 
-              def embed_font(match):
-                  raw = match.group("url").strip()
-                  if not raw or raw.startswith(("data:", "http://", "https://", "//")):
-                      return match.group(0)
-                  decoded = unquote(raw.split("?", 1)[0].split("#", 1)[0])
-                  if not Path(decoded).suffix.lower() in font_exts:
-                      return match.group(0)
+          html = INDEX.read_text(encoding="utf-8")
 
-                  candidates = [
-                      (css_path.parent / decoded).resolve(),
-                      (ASSETS / decoded.lstrip("/")).resolve(),
-                  ]
-                  target = next((p for p in candidates if p.is_file()), None)
+          def replace_fontawesome_link(match):
+              tag = match.group(0)
+              href_match = re.search(r'\bhref\s*=\s*(["\'])(.*?)\1', tag, re.IGNORECASE)
+              if not href_match:
+                  return tag
 
-                  # The offline bundler may store fonts under a hashed/vendor path.
-                  if target is None and VENDOR.is_dir():
-                      basename = Path(decoded).name
-                      matches = list(VENDOR.rglob(basename))
-                      if matches:
-                          target = matches[0].resolve()
+              href = unescape(href_match.group(2))
+              is_fa_link = "font-awesome" in href.lower() or "fontawesome" in href.lower()
 
-                  if target is None:
-                      missing.append(raw)
-                      return match.group(0)
-
+              # Also recognize a CSS file that the earlier offline bundler
+              # already downloaded and rewrote to a local path.
+              if not is_fa_link and not href.lower().startswith(("http://", "https://", "data:")):
+                  candidate = (ASSETS / href).resolve()
                   try:
-                      target.relative_to(ASSETS)
-                  except ValueError:
-                      missing.append(raw + " (outside APK assets)")
-                      return match.group(0)
+                      if candidate.is_file():
+                          existing_css = candidate.read_text(encoding="utf-8", errors="ignore")
+                          is_fa_link = "Font Awesome" in existing_css or "fontawesome" in existing_css.lower()
+                  except Exception:
+                      pass
 
-                  ext = target.suffix.lower()
-                  mime = font_exts[ext]
-                  payload = base64.b64encode(target.read_bytes()).decode("ascii")
-                  embedded.add(str(target))
-                  print("Embedded Font Awesome font:", target.relative_to(ASSETS), target.stat().st_size, "bytes")
-                  return 'url("data:' + mime + ';base64,' + payload + '")'
+              if not is_fa_link:
+                  return tag
 
-              css = url_re.sub(embed_font, css)
-
-              # Embed stylesheet in the document so it is independent of
-              # WebView stylesheet URL resolution. Keep all original app CSS.
-              head_match = re.search(r"(<head\b[^>]*>)([\s\S]*?)(</head\s*>)", html, re.I)
-              if not head_match:
-                  raise SystemExit("ERROR: HTML head element not found; cannot embed Font Awesome CSS.")
-
-              head_open, head_content, head_close = head_match.groups()
-              head_content = re.sub(
-                  r"<style\b[^>]*id=['\"]was-fontawesome-embedded['\"][^>]*>[\s\S]*?</style\s*>",
-                  "", head_content, flags=re.I
+              return (
+                  tag[:href_match.start(2)]
+                  + "_offline_vendor/fontawesome/css/all.min.css"
+                  + tag[href_match.end(2):]
               )
-              embedded_style = '\n<style id="was-fontawesome-embedded">\n' + css + '\n</style>\n'
-              html = html[:head_match.start()] + head_open + head_content + embedded_style + head_close + html[head_match.end():]
-              INDEX.write_text(html, encoding="utf-8")
 
-              print("Font Awesome CSS source:", css_path.relative_to(ASSETS))
-              print("Font Awesome CSS bytes embedded:", len(css.encode("utf-8")))
-              print("Font files embedded:", len(embedded))
-              if missing:
-                  print("WARNING: Some font URLs were not found locally:", ", ".join(missing[:10]))
-              print("SUCCESS: Font Awesome embedding step completed without an external download.")
-          PYFA
+          link_tag_re = re.compile(r"<link\b[^>]*>", re.IGNORECASE)
+          html, replaced_links = link_tag_re.subn(replace_fontawesome_link, html)
+
+          if replaced_links == 0:
+              local_link = '<link rel="stylesheet" href="_offline_vendor/fontawesome/css/all.min.css">'
+              if re.search(r"</head\s*>", html, re.IGNORECASE):
+                  html = re.sub(r"</head\s*>", local_link + "\n</head>", html, count=1, flags=re.IGNORECASE)
+              else:
+                  html = local_link + "\n" + html
+
+          INDEX.write_text(html, encoding="utf-8")
+
+          saved_fonts = list(FONT_DIR.glob("*"))
+          print("Font Awesome stylesheet:", CSS_PATH)
+          print("Font Awesome local font files:", len(saved_fonts))
+          print("Font Awesome links updated:", replaced_links)
+          print("SUCCESS: Font Awesome CSS and WOFF2 fonts are packaged locally.")
+          PY
 
       - name: Verify Critical Offline Assets
         run: |
@@ -1905,88 +1945,24 @@ jobs:
           print("Tailwind CDN script removed: OK")
           PY
 
-          echo "=== Font Awesome Usage & Local Font Verification ==="
-          python3 - <<'PYFONTS'
-          from pathlib import Path
-          import re
+          echo "=== Font files (.woff2 / .woff / .ttf) ==="
+          WOFF_COUNT=$(find "$ASSETS" \( -name "*.woff2" -o -name "*.woff" -o -name "*.ttf" \) 2>/dev/null | wc -l)
+          echo "Font files found: $WOFF_COUNT"
+          if [ "$WOFF_COUNT" -lt 1 ]; then
+            echo "ERROR: No font files in APK assets — icons will be invisible."
+            echo "Check that _bundled/ or _offline_vendor/ contains font files."
+            echo "Aborting build."
+            exit 1
+          fi
 
-          assets = Path("myapp/app/src/main/assets")
-          font_exts = (".woff2", ".woff", ".ttf", ".otf", ".eot")
-          font_files = [
-              p for p in assets.rglob("*")
-              if p.is_file() and p.suffix.lower() in font_exts
-          ]
-          print(f"Font files found: {len(font_files)}")
-          for ff in font_files[:15]:
-              print("  FONT:", ff.relative_to(assets))
-
-          # Detect whether the project actually uses Font Awesome
-          fa_used = False
-          fa_reasons = []
-          fa_html_js_re = re.compile(
-              r'(?:font-awesome|fontawesome|@fortawesome|\bfa-(?:solid|regular|brands|light|thin|duotone|sharp|fw|lg|xl|2xl|xs|sm|2x|3x|4x|5x|spin|pulse|home|user|check|times|xmark|bars|search|gear|cog|star|heart|play|pause|plus|minus|trash|edit|pen|arrow-|chevron-|circle-|square-)[a-z0-9-]*|\b(?:fas|far|fab|fal|fat|fad)\s+fa-[a-z0-9-]+)',
-              re.IGNORECASE,
-          )
-          fa_css_re = re.compile(
-              r'(?:font-family\s*:\s*["\']?Font\s*Awesome|fontawesome|@fortawesome)',
-              re.IGNORECASE,
-          )
-
-          for src in sorted(assets.rglob("*")):
-              if not src.is_file():
-                  continue
-              rel = src.relative_to(assets).as_posix()
-              if rel.startswith("_generated/"):
-                  continue
-              ext = src.suffix.lower()
-              if ext not in (".html", ".htm", ".css", ".js", ".jsx", ".ts", ".tsx"):
-                  continue
-              try:
-                  text = src.read_text(encoding="utf-8", errors="ignore")
-              except Exception:
-                  continue
-
-              if ext == ".css":
-                  if fa_css_re.search(text):
-                      fa_used = True
-                      fa_reasons.append(f"CSS reference in {rel}")
-              else:
-                  # Check external/bundled FA stylesheet links or FA icon classes
-                  if re.search(r'<link[^>]+(?:font-awesome|fontawesome|fortawesome)[^>]*>', text, re.IGNORECASE):
-                      fa_used = True
-                      fa_reasons.append(f"Font Awesome stylesheet link in {rel}")
-                  elif fa_html_js_re.search(text):
-                      fa_used = True
-                      fa_reasons.append(f"Font Awesome icon/class usage in {rel}")
-
-          fa_css_files = []
-          for css_path in sorted(assets.rglob("*.css")):
-              try:
-                  css_txt = css_path.read_text(encoding="utf-8", errors="ignore")
-                  if re.search(r'font-family\s*:\s*["\']?Font\s*Awesome', css_txt, re.IGNORECASE):
-                      fa_css_files.append(css_path)
-              except Exception:
-                  pass
-
-          index_html = (assets / "index.html").read_text(encoding="utf-8", errors="ignore")
-          has_embedded_fa = 'id="was-fontawesome-embedded"' in index_html
-
-          if not fa_used and not fa_css_files and not has_embedded_fa:
-              print("Font Awesome is NOT used in this project; skipping required Font Awesome font check.")
-          else:
-              print("Font Awesome usage detected:")
-              for reason in fa_reasons[:10]:
-                  print("  -", reason)
-              if fa_css_files:
-                  print("Font Awesome CSS:", fa_css_files[0].relative_to(assets))
-              if len(font_files) < 1:
-                  raise SystemExit(
-                      "ERROR: Font Awesome is used in this project, but no local font files "
-                      "(.woff2/.woff/.ttf/.otf/.eot) were found in APK assets. "
-                      "Check that _bundled/ or _offline_vendor/ contains the Font Awesome webfonts."
-                  )
-              print(f"Font Awesome local fonts verified: {len(font_files)} file(s) packaged.")
-          PYFONTS
+          echo "=== Font Awesome CSS sanity check ==="
+          FA_CSS=$(find "$ASSETS" -name "*.css" 2>/dev/null | xargs grep -l "font-family.*Font Awesome" 2>/dev/null | head -1 || true)
+          if [ -z "$FA_CSS" ]; then
+            echo "WARNING: No Font Awesome CSS detected in APK assets."
+            echo "Icons may still be visible if CSS is inlined, but check the report."
+          else
+            echo "Font Awesome CSS: $FA_CSS"
+          fi
 
           echo "=== All local asset references in index.html ==="
           grep -oE '(src|href)="[^"]*"' "$ASSETS/index.html" | grep -vE '^(src|href)="https?://' | head -20 || true
@@ -2214,7 +2190,7 @@ jobs:
 
           cat > myapp/build.gradle <<'EOF'
           plugins {
-              id 'com.android.application' version '8.10.0' apply false
+              id 'com.android.application' version '8.1.0' apply false
           }
           EOF
 
@@ -2225,12 +2201,12 @@ jobs:
 
           android {
               namespace 'com.app.builder'
-              compileSdk 36
+              compileSdk 34
 
               defaultConfig {
                   applicationId 'com.app.builder'
                   minSdk 21
-                  targetSdk 36
+                  targetSdk 34
                   versionCode 1
                   versionName '1.0'
               }
@@ -2251,9 +2227,10 @@ jobs:
 
           gradle_file = Path("myapp/app/build.gradle")
           content = gradle_file.read_text(encoding="utf-8")
-          content = content.replace("com.app.builder", config["packageName"])
-          content = content.replace("versionCode 1", "versionCode " + str(int(config.get("versionCode", 1))))
-          content = content.replace("versionName '1.0'", "versionName '" + str(config.get("versionName", "1.0.0")).replace("'", "") + "'")
+          content = content.replace(
+              "com.app.builder",
+              config["packageName"]
+          )
           gradle_file.write_text(content, encoding="utf-8")
           PY
         env:
@@ -3001,375 +2978,6 @@ jobs:
       # ============================================================
       # AndroidX (ADDED) — Jetifier + AndroidX support
       # ============================================================
-      # ============================================================
-      # OFFLINE PROTECTED BINARY ASSETS
-      # Runs after all HTML/CSS/offline/AdMob asset processing.
-      # Every WebView asset is AES-256-GCM encrypted and stored under
-      # a SHA-256-derived filename. Original readable files are removed.
-      # The native WebViewAssetLoader handler decrypts resources in memory.
-      # ============================================================
-      - name: Encrypt APK assets into protected binary format
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          python3 - <<'PY'
-          import hashlib
-          import os
-          import re
-          import shutil
-          from pathlib import Path
-          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-
-          assets = Path("myapp/app/src/main/assets").resolve()
-          java_root = Path("myapp/app/src/main/java")
-          if not assets.is_dir() or not (assets / "index.html").is_file():
-              raise SystemExit("ERROR: APK assets or index.html are missing before encryption.")
-
-          main_activity = next(java_root.rglob("MainActivity.java"), None)
-          if main_activity is None:
-              raise SystemExit("ERROR: MainActivity.java was not generated.")
-
-          source = main_activity.read_text(encoding="utf-8")
-          package_match = re.search(r"^\s*package\s+([A-Za-z0-9_.]+)\s*;", source, re.M)
-          if not package_match:
-              raise SystemExit("ERROR: Could not determine the Android package name.")
-          package_name = package_match.group(1)
-
-          # Match the generated Java call regardless of formatting/whitespace.
-          # MainActivity currently emits: .addPathHandler("/assets/",new WebViewAssetLoader.AssetsPathHandler(this))
-          old_handler_pattern = re.compile(
-              r'\.addPathHandler\(\s*"/assets/"\s*,\s*'
-              r'new\s+WebViewAssetLoader\.AssetsPathHandler\(\s*this\s*\)\s*\)'
-          )
-          new_handler = '.addPathHandler("/assets/", new EncryptedAssetsPathHandler(this))'
-          if old_handler_pattern.search(source):
-              source, replacements = old_handler_pattern.subn(new_handler, source, count=1)
-              if replacements != 1:
-                  raise SystemExit("ERROR: Failed to replace the WebViewAssetLoader assets handler.")
-              print("Protected assets handler installed in MainActivity.java.")
-          elif 'new EncryptedAssetsPathHandler(this)' in source:
-              print("Protected assets handler already installed — skipping replacement.")
-          else:
-              raise SystemExit("ERROR: Could not locate the WebViewAssetLoader /assets/ handler in MainActivity.java. Check generated source format.")
-
-          if "WebView.setWebContentsDebuggingEnabled(false);" not in source:
-              source = source.replace(
-                  "webView = new WebView(this);",
-                  "WebView.setWebContentsDebuggingEnabled(false);\n                  webView = new WebView(this);",
-                  1
-              )
-          main_activity.write_text(source, encoding="utf-8")
-
-          protected_dir = assets / "p"
-          if protected_dir.exists():
-              shutil.rmtree(protected_dir)
-          protected_dir.mkdir(parents=True, exist_ok=True)
-
-          source_files = sorted(
-              path for path in assets.rglob("*")
-              if path.is_file() and protected_dir not in path.parents
-          )
-          if not source_files:
-              raise SystemExit("ERROR: No APK assets were found to encrypt.")
-
-          key = AESGCM.generate_key(bit_length=256)
-          aes = AESGCM(key)
-          mask = os.urandom(32)
-          masked_key = bytes(a ^ b for a, b in zip(key, mask))
-
-          def java_byte_array(values):
-              return "new byte[] { " + ", ".join(
-                  "(byte) 0x%02x" % value for value in values
-              ) + " }"
-
-          handler_code = r"""package PACKAGE_NAME;
-
-          import android.content.Context;
-          import android.net.Uri;
-          import android.util.Log;
-          import android.webkit.WebResourceResponse;
-          import androidx.webkit.WebViewAssetLoader;
-
-          import java.io.ByteArrayInputStream;
-          import java.io.ByteArrayOutputStream;
-          import java.io.FileNotFoundException;
-          import java.io.InputStream;
-          import java.nio.charset.StandardCharsets;
-          import java.security.MessageDigest;
-          import java.util.HashMap;
-          import java.util.Locale;
-          import java.util.Map;
-
-          import javax.crypto.Cipher;
-          import javax.crypto.spec.GCMParameterSpec;
-          import javax.crypto.spec.SecretKeySpec;
-
-          public final class EncryptedAssetsPathHandler implements WebViewAssetLoader.PathHandler {
-              private static final String TAG = "ProtectedAssets";
-              private static final int NONCE_SIZE = 12;
-              private static final int TAG_BITS = 128;
-              private static final int MAX_ASSET_BYTES = 134217728;
-              private final Context context;
-
-              private static final byte[] KEY_MASKED = MASKED_ARRAY;
-              private static final byte[] KEY_MASK = MASK_ARRAY;
-
-              public EncryptedAssetsPathHandler(Context context) {
-                  this.context = context.getApplicationContext();
-              }
-
-              private static byte[] getBuildKey() {
-                  byte[] key = KEY_MASKED.clone();
-                  for (int i = 0; i < key.length; i++) {
-                      key[i] = (byte) (key[i] ^ KEY_MASK[i]);
-                  }
-                  return key;
-              }
-
-              @Override
-              public WebResourceResponse handle(String requestedPath) {
-                  try {
-                      String path = Uri.decode(requestedPath == null ? "" : requestedPath);
-                      path = path.replace('\\', '/');
-                      while (path.startsWith("/")) {
-                          path = path.substring(1);
-                      }
-
-                      if (path.length() == 0 || path.startsWith("../") ||
-                              path.equals("..") || path.contains("/../") ||
-                              path.contains("/./")) {
-                          return errorResponse(400, "Invalid asset path");
-                      }
-
-                      String[] segments = path.split("/");
-                      for (String segment : segments) {
-                          if (segment.length() == 0 || segment.equals(".") || segment.equals("..")) {
-                              return errorResponse(400, "Invalid asset path");
-                          }
-                      }
-
-                      String hashedName = sha256(path);
-                      String encryptedAssetPath = "p/" + hashedName + ".bin";
-
-                      byte[] encrypted;
-                      try (InputStream input = context.getAssets().open(encryptedAssetPath)) {
-                          encrypted = readAll(input);
-                      } catch (FileNotFoundException missing) {
-                          return errorResponse(404, "Protected asset not found");
-                      }
-
-                      if (encrypted.length <= NONCE_SIZE + 16) {
-                          return errorResponse(500, "Protected asset is incomplete");
-                      }
-
-                      byte[] nonce = new byte[NONCE_SIZE];
-                      System.arraycopy(encrypted, 0, nonce, 0, NONCE_SIZE);
-
-                      Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-                      cipher.init(
-                          Cipher.DECRYPT_MODE,
-                          new SecretKeySpec(getBuildKey(), "AES"),
-                          new GCMParameterSpec(TAG_BITS, nonce)
-                      );
-
-                      byte[] clear = cipher.doFinal(
-                          encrypted,
-                          NONCE_SIZE,
-                          encrypted.length - NONCE_SIZE
-                      );
-
-                      String mime = mimeType(path);
-                      String encoding = isTextMime(mime) ? "UTF-8" : null;
-                      Map<String, String> headers = new HashMap<>();
-                      headers.put("Cache-Control", "no-store");
-                      headers.put("X-Content-Type-Options", "nosniff");
-
-                      return new WebResourceResponse(
-                          mime, encoding, 200, "OK", headers,
-                          new ByteArrayInputStream(clear)
-                      );
-                  } catch (Exception exception) {
-                      Log.e(TAG, "Unable to decrypt requested APK asset", exception);
-                      return errorResponse(500, "Protected asset could not be decrypted");
-                  }
-              }
-
-              private byte[] readAll(InputStream input) throws Exception {
-                  ByteArrayOutputStream output = new ByteArrayOutputStream();
-                  byte[] buffer = new byte[8192];
-                  int total = 0;
-                  int count;
-                  while ((count = input.read(buffer)) != -1) {
-                      total += count;
-                      if (total > MAX_ASSET_BYTES) {
-                          throw new IllegalStateException("Asset exceeds protected loader size limit");
-                      }
-                      output.write(buffer, 0, count);
-                  }
-                  return output.toByteArray();
-              }
-
-              private String sha256(String value) throws Exception {
-                  byte[] digest = MessageDigest.getInstance("SHA-256")
-                      .digest(value.getBytes(StandardCharsets.UTF_8));
-                  StringBuilder result = new StringBuilder();
-                  for (byte item : digest) {
-                      result.append(String.format(Locale.US, "%02x", item & 0xff));
-                  }
-                  return result.toString();
-              }
-
-              private String mimeType(String path) {
-                  String lower = path.toLowerCase(Locale.US);
-                  if (lower.endsWith(".html") || lower.endsWith(".htm")) return "text/html";
-                  if (lower.endsWith(".css")) return "text/css";
-                  if (lower.endsWith(".js") || lower.endsWith(".mjs")) return "application/javascript";
-                  if (lower.endsWith(".json") || lower.endsWith(".map")) return "application/json";
-                  if (lower.endsWith(".svg")) return "image/svg+xml";
-                  if (lower.endsWith(".xml")) return "application/xml";
-                  if (lower.endsWith(".txt")) return "text/plain";
-                  if (lower.endsWith(".png")) return "image/png";
-                  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
-                  if (lower.endsWith(".gif")) return "image/gif";
-                  if (lower.endsWith(".webp")) return "image/webp";
-                  if (lower.endsWith(".ico")) return "image/x-icon";
-                  if (lower.endsWith(".woff2")) return "font/woff2";
-                  if (lower.endsWith(".woff")) return "font/woff";
-                  if (lower.endsWith(".ttf")) return "font/ttf";
-                  if (lower.endsWith(".otf")) return "font/otf";
-                  if (lower.endsWith(".wasm")) return "application/wasm";
-                  if (lower.endsWith(".mp4")) return "video/mp4";
-                  if (lower.endsWith(".mp3")) return "audio/mpeg";
-                  if (lower.endsWith(".pdf")) return "application/pdf";
-                  return "application/octet-stream";
-              }
-
-              private boolean isTextMime(String mime) {
-                  return mime.startsWith("text/") ||
-                      mime.equals("application/javascript") ||
-                      mime.equals("application/json") ||
-                      mime.equals("application/xml") ||
-                      mime.equals("image/svg+xml");
-              }
-
-              private WebResourceResponse errorResponse(int status, String message) {
-                  Map<String, String> headers = new HashMap<>();
-                  headers.put("Cache-Control", "no-store");
-                  return new WebResourceResponse(
-                      "text/plain", "UTF-8", status,
-                      status == 404 ? "Not Found" : "Protected Asset Error",
-                      headers,
-                      new ByteArrayInputStream(message.getBytes(StandardCharsets.UTF_8))
-                  );
-              }
-          }
-          """
-          handler_code = handler_code.replace("PACKAGE_NAME", package_name)
-          handler_code = handler_code.replace("MASKED_ARRAY", java_byte_array(masked_key))
-          handler_code = handler_code.replace("MASK_ARRAY", java_byte_array(mask))
-
-          package_dir = java_root / Path(*package_name.split("."))
-          package_dir.mkdir(parents=True, exist_ok=True)
-          (package_dir / "EncryptedAssetsPathHandler.java").write_text(
-              handler_code, encoding="utf-8"
-          )
-
-          encrypted_count = 0
-          total_plain_bytes = 0
-          for source_file in source_files:
-              relative = source_file.relative_to(assets).as_posix()
-              plain = source_file.read_bytes()
-              nonce = os.urandom(12)
-              encrypted_bytes = nonce + aes.encrypt(nonce, plain, None)
-              asset_id = hashlib.sha256(relative.encode("utf-8")).hexdigest()
-              (protected_dir / (asset_id + ".bin")).write_bytes(encrypted_bytes)
-              total_plain_bytes += len(plain)
-              encrypted_count += 1
-
-          for source_file in source_files:
-              source_file.unlink()
-
-          for directory in sorted(
-              (item for item in assets.rglob("*") if item.is_dir() and item != protected_dir),
-              key=lambda item: len(item.parts),
-              reverse=True
-          ):
-              try:
-                  directory.rmdir()
-              except OSError:
-                  pass
-
-          remaining = [
-              item.relative_to(assets).as_posix()
-              for item in assets.rglob("*")
-              if item.is_file() and item.suffix.lower() != ".bin"
-          ]
-          if remaining:
-              raise SystemExit(
-                  "ERROR: Plaintext APK assets remain after encryption: " +
-                  ", ".join(remaining[:20])
-              )
-
-          if len(list(protected_dir.glob("*.bin"))) != encrypted_count:
-              raise SystemExit("ERROR: Protected binary asset verification failed.")
-
-          print("PROTECTED APK ASSET ENCRYPTION PASSED")
-          print("Encrypted asset count:", encrypted_count)
-          print("Original plaintext bytes:", total_plain_bytes)
-          print("Stored encrypted files under: assets/p/*.bin")
-          print("Native loader: EncryptedAssetsPathHandler.java")
-          print("Original readable asset files removed from APK assets.")
-          PY
-
-      - name: Prepare temporary AAB signing configuration
-        if: ${{ github.event.client_payload.buildType == 'aab' }}
-        env:
-          SIGNING_JSON: ${{ toJson(github.event.client_payload.signing) }}
-          AAB_VAULT_MASTER_KEY: ${{ secrets.AAB_VAULT_MASTER_KEY }}
-        run: |
-          python3 - <<'PY'
-          import base64, json, os, re, urllib.request
-          from pathlib import Path
-          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-          payload = json.loads(os.environ.get("SIGNING_JSON", "null") or "null")
-          if not isinstance(payload, dict) or not payload.get("encryptedSigningDownloadUrl"):
-              raise SystemExit("ERROR: Encrypted AAB signing package is missing.")
-          master = base64.b64decode(os.environ.get("AAB_VAULT_MASTER_KEY", ""), validate=True)
-          if len(master) != 32: raise SystemExit("ERROR: GitHub secret AAB_VAULT_MASTER_KEY must decode to exactly 32 bytes.")
-          request = urllib.request.Request(payload["encryptedSigningDownloadUrl"], headers={"User-Agent":"Web-App-Studio-AAB-Builder"})
-          with urllib.request.urlopen(request, timeout=60) as response: encrypted = response.read()
-          if len(encrypted) < 29 or len(encrypted) > 4 * 1024 * 1024: raise SystemExit("ERROR: Encrypted signing package is invalid or too large.")
-          nonce, tag, ciphertext = encrypted[:12], encrypted[12:28], encrypted[28:]
-          record = json.loads(AESGCM(master).decrypt(nonce, ciphertext + tag, None))
-          for name in ("storePassword", "keyPassword", "keyAlias"):
-              if not record.get(name): raise SystemExit("ERROR: Missing signing field: " + name)
-              print("::add-mask::" + str(record[name]))
-          key_bytes = base64.b64decode(record["keystoreBase64"], validate=True)
-          if not key_bytes or len(key_bytes) > 2 * 1024 * 1024: raise SystemExit("ERROR: Keystore is empty or exceeds 2 MB.")
-          Path("myapp/release-key.jks").write_bytes(key_bytes)
-          store_type = str(record.get("keystoreType", "JKS")).upper()
-          if store_type not in ("JKS", "PKCS12"): raise SystemExit("ERROR: Unsupported keystore type.")
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
-              env.write("AAB_STORE_PASSWORD=" + str(record["storePassword"]) + "\n")
-              env.write("AAB_KEY_ALIAS=" + str(record["keyAlias"]) + "\n")
-              env.write("AAB_KEY_PASSWORD=" + str(record["keyPassword"]) + "\n")
-              env.write("AAB_STORE_TYPE=" + store_type + "\n")
-          gradle = Path("myapp/app/build.gradle")
-          content = gradle.read_text(encoding="utf-8")
-          signing_and_build_types = "\n    signingConfigs {\n        release {\n            storeFile file('../release-key.jks')\n            storeType System.getenv('AAB_STORE_TYPE')\n            storePassword System.getenv('AAB_STORE_PASSWORD')\n            keyAlias System.getenv('AAB_KEY_ALIAS')\n            keyPassword System.getenv('AAB_KEY_PASSWORD')\n        }\n    }\n\n    buildTypes {\n        release { signingConfig signingConfigs.release }\n    }\n"
-          android_start = content.find("android {")
-          if android_start < 0:
-              raise SystemExit("ERROR: Could not find android { block in app/build.gradle.")
-          android_close_match = re.search(r"(?m)^}\s*$", content[android_start:])
-          if not android_close_match:
-              raise SystemExit("ERROR: Could not find closing brace for android block in app/build.gradle.")
-          android_close = android_start + android_close_match.start()
-          content = content[:android_close] + signing_and_build_types + content[android_close:]
-          gradle.write_text(content, encoding="utf-8")
-          print("Temporary encrypted signing package decrypted for this build.")
-          PY
-
       - name: Enable AndroidX
         run: |
           cat > myapp/gradle.properties <<'EOF'
@@ -3377,24 +2985,17 @@ jobs:
           android.enableJetifier=true
           EOF
 
-      - name: Install Gradle 8.11.1
+      - name: Install Gradle 8.0
         run: |
-          curl -fsSL https://services.gradle.org/distributions/gradle-8.11.1-bin.zip -o /tmp/gradle.zip
+          curl -fsSL https://services.gradle.org/distributions/gradle-8.0-bin.zip -o /tmp/gradle.zip
           unzip -q /tmp/gradle.zip -d /tmp
-          /tmp/gradle-8.11.1/bin/gradle wrapper --gradle-version 8.11.1 --project-dir myapp
+          /tmp/gradle-8.0/bin/gradle wrapper --gradle-version 8.0 --project-dir myapp
 
       - name: Build APK
         run: |
           cd myapp
           chmod +x gradlew
           ./gradlew assembleDebug
-
-      - name: Build signed Android App Bundle (AAB)
-        if: ${{ github.event.client_payload.buildType == 'aab' }}
-        run: |
-          cd myapp
-          ./gradlew bundleRelease
-          test -s app/build/outputs/bundle/release/app-release.aab
 
       - name: Upload APK to Public GitHub Release
         env:
@@ -3409,32 +3010,10 @@ jobs:
             exit 1
           fi
 
-          FILES=("$APK")
-          if [ "${{ github.event.client_payload.buildType }}" = "aab" ]; then
-            AAB="myapp/app/build/outputs/bundle/release/app-release.aab"
-            if [ ! -s "$AAB" ]; then echo "ERROR: Signed AAB file not found."; exit 1; fi
-            FILES+=("$AAB")
-          fi
-          gh release create "$TAG" "${FILES[@]}" \
+          gh release create "$TAG" "$APK" \
             --repo "$GITHUB_REPOSITORY" \
-            --title "Android Build ${BUILD_ID}" \
-            --notes "Build output. AAB is release-signed when requested."
-
-      - name: Delete temporary encrypted signing package from R2
-        if: always() && github.event.client_payload.buildType == 'aab'
-        env:
-          BUILD_ID: ${{ github.event.client_payload.buildId }}
-          AAB_VAULT_MASTER_KEY: ${{ secrets.AAB_VAULT_MASTER_KEY }}
-        run: |
-          curl -fsS -X POST "https://apk-backend-ujf8.vercel.app/api/r2-delete-signing" \
-            -H "Authorization: Bearer ${AAB_VAULT_MASTER_KEY}" \
-            -H "Content-Type: application/json" \
-            --data "{\"buildId\":\"${BUILD_ID}\"}" || echo "WARNING: temporary encrypted signing object cleanup failed."
-
-      - name: Remove temporary signing material
-        if: always()
-        run: |
-          rm -f myapp/release-key.jks
+            --title "APK ${BUILD_ID}" \
+            --notes "Your APK build is complete."
 
       - name: Delete Temporary Build Branch
         if: always()
