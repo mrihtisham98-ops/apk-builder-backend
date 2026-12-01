@@ -1069,6 +1069,66 @@ jobs:
               )
               print("Native Android ShareBridge generated and registered (no permission required).")
 
+          # The permission-result handler in the base MainActivity references
+          # saveDownloadFile() unconditionally. When the Downloads feature is not
+          # detected, the DownloadsBridge block below is skipped, so add the file
+          # writer methods here as a compile-safe fallback.
+          if "downloads" not in detected_features:
+              fallback_download_methods = """              private String sanitizeDownloadName(String name) {
+                  String value = (name == null || name.trim().isEmpty()) ? "download.bin" : name.trim();
+                  value = value.replaceAll("[^a-zA-Z0-9._-]", "_");
+                  return value.length() > 120 ? value.substring(value.length() - 120) : value;
+              }
+
+              private void saveDownloadFile(String filename, String mimeType, String base64Data) {
+                  OutputStream output = null;
+                  try {
+                      byte[] bytes = Base64.decode(base64Data, Base64.DEFAULT);
+                      if (android.os.Build.VERSION.SDK_INT >= 29) {
+                          ContentValues values = new ContentValues();
+                          values.put(MediaStore.Downloads.DISPLAY_NAME, filename);
+                          values.put(MediaStore.Downloads.MIME_TYPE, mimeType);
+                          values.put(MediaStore.Downloads.RELATIVE_PATH, android.os.Environment.DIRECTORY_DOWNLOADS);
+                          values.put(MediaStore.Downloads.IS_PENDING, 1);
+                          Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                          if (uri == null) throw new IllegalStateException("Could not create Downloads entry.");
+                          output = getContentResolver().openOutputStream(uri);
+                          if (output == null) throw new IllegalStateException("Could not open Downloads file.");
+                          output.write(bytes);
+                          output.flush();
+                          output.close();
+                          output = null;
+                          ContentValues ready = new ContentValues();
+                          ready.put(MediaStore.Downloads.IS_PENDING, 0);
+                          getContentResolver().update(uri, ready, null, null);
+                      } else {
+                          File directory = android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS);
+                          if (!directory.exists() && !directory.mkdirs()) throw new IllegalStateException("Could not create Downloads folder.");
+                          File file = new File(directory, filename);
+                          output = new FileOutputStream(file);
+                          output.write(bytes);
+                          output.flush();
+                          output.close();
+                          output = null;
+                      }
+                      Toast.makeText(this, "Saved to Downloads: " + filename, Toast.LENGTH_LONG).show();
+                      android.util.Log.i("WebAppStudioDownload", "Saved " + bytes.length + " bytes to Downloads/" + filename);
+                  } catch (Exception error) {
+                      android.util.Log.e("WebAppStudioDownload", "Blob download failed", error);
+                      Toast.makeText(this, "Download failed: " + error.getMessage(), Toast.LENGTH_LONG).show();
+                  } finally {
+                      if (output != null) try { output.close(); } catch (Exception ignored) { }
+                  }
+              }
+          """
+              java_code = re.sub(
+                  r'@Override\s+protected void onActivityResult\(',
+                  fallback_download_methods + '@Override\n    protected void onActivityResult(',
+                  java_code,
+                  count=1
+              )
+              print("Download file writer methods added for builds without detected Downloads feature.")
+
           if "downloads" in detected_features:
               java_code = java_code.replace(
                   'webView.loadUrl("https://appassets.androidplatform.net/assets/index.html");',
