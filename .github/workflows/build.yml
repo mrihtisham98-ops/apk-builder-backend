@@ -496,8 +496,32 @@ jobs:
           application.set(f"{{{android_ns}}}label", app_name)
           application.set(
               f"{{{android_ns}}}theme",
-              "@android:style/Theme.Material.NoActionBar"
+              "@style/AppTheme"
           )
+
+          # Android 12+ enforces a system launch splash. Use a transparent
+          # 1dp icon so the app icon is never shown; keep only the matching
+          # background while the WebView starts the real custom splash.
+          res_values = root / "app/src/main/res/values"
+          res_values.mkdir(parents=True, exist_ok=True)
+          (res_values / "styles.xml").write_text('''<?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme" parent="android:style/Theme.Material.NoActionBar">
+                  <item name="android:windowBackground">#050302</item>
+                  <item name="android:windowSplashScreenBackground">#050302</item>
+                  <item name="android:windowSplashScreenAnimatedIcon">@drawable/was_transparent_splash</item>
+                  <item name="android:windowSplashScreenAnimationDuration">0</item>
+              </style>
+          </resources>
+          ''', encoding="utf-8")
+          res_drawable = root / "app/src/main/res/drawable"
+          res_drawable.mkdir(parents=True, exist_ok=True)
+          (res_drawable / "was_transparent_splash.xml").write_text('''<?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <size android:width="1dp" android:height="1dp" />
+              <solid android:color="#00000000" />
+          </shape>
+          ''', encoding="utf-8")
           application.set(
               f"{{{android_ns}}}usesCleartextTraffic",
               "true"
@@ -831,7 +855,6 @@ jobs:
 
           public class MainActivity extends Activity {{
               private WebView webView;
-              private View startupCover;
               private ValueCallback<Uri[]> filePathCallback;
               private static final int FILE_CHOOSER_REQUEST_CODE = 1001;
               private static final int WAS_WEB_PERMISSION_REQUEST = 7302;
@@ -850,9 +873,8 @@ jobs:
               @Override
               protected void onCreate(Bundle savedInstanceState) {{
                   super.onCreate(savedInstanceState);
-                  // Keep the Android launch surface dark while WebView loads.
+                  // No native logo/cover: the HTML custom splash is the first app UI.
                   getWindow().setBackgroundDrawable(new ColorDrawable(Color.rgb(5, 3, 2)));
-
                   webView = new WebView(this);
                   webView.setBackgroundColor(Color.rgb(5, 3, 2));
 
@@ -873,41 +895,9 @@ jobs:
                           return assetLoader.shouldInterceptRequest(request.getUrl());
                       }}
 
-                      @Override
-                      public void onPageFinished(WebView view, String url) {{
-                          super.onPageFinished(view, url);
-                          // Fallback for custom splash scripts without the native-ready callback.
-                          releaseStartupCover();
-                      }}
                   }});
 
-                  webView.addJavascriptInterface(new SplashBridge(), "AndroidSplash");
-
-                  FrameLayout appRoot = new FrameLayout(this);
-                  appRoot.setBackgroundColor(Color.rgb(5, 3, 2));
-                  appRoot.addView(webView, new FrameLayout.LayoutParams(
-                      ViewGroup.LayoutParams.MATCH_PARENT,
-                      ViewGroup.LayoutParams.MATCH_PARENT
-                  ));
-
-                  // Native first frame: app icon on the same dark splash background.
-                  FrameLayout nativeCover = new FrameLayout(this);
-                  nativeCover.setBackgroundColor(Color.rgb(5, 3, 2));
-                  ImageView launchLogo = new ImageView(this);
-                  launchLogo.setImageResource(R.mipmap.ic_launcher);
-                  launchLogo.setScaleType(ImageView.ScaleType.FIT_CENTER);
-                  int launchLogoSize = (int) (152 * getResources().getDisplayMetrics().density);
-                  FrameLayout.LayoutParams logoParams = new FrameLayout.LayoutParams(
-                      launchLogoSize, launchLogoSize, Gravity.CENTER
-                  );
-                  nativeCover.addView(launchLogo, logoParams);
-                  startupCover = nativeCover;
-                  appRoot.addView(startupCover, new FrameLayout.LayoutParams(
-                      ViewGroup.LayoutParams.MATCH_PARENT,
-                      ViewGroup.LayoutParams.MATCH_PARENT
-                  ));
-
-                  setContentView(appRoot);
+                  setContentView(webView);
 
                   webView.setWebChromeClient(new WebChromeClient() {{
                       @Override
@@ -963,27 +953,9 @@ jobs:
                       }}
                   }});
 
-                  // Attach the WebView and native cover BEFORE starting navigation.
-                  // This prevents the editor/home HTML from flashing before splash JS runs.
+                  // Load the page directly; the injected custom splash runs
+                  // immediately after the opening body tag, before app content.
                   webView.loadUrl("https://appassets.androidplatform.net/assets/index.html");
-              }}
-
-              private void releaseStartupCover() {{
-                  runOnUiThread(() -> {{
-                      View cover = startupCover;
-                      if (cover != null) {{
-                          ViewGroup parent = (ViewGroup) cover.getParent();
-                          if (parent != null) parent.removeView(cover);
-                          startupCover = null;
-                      }}
-                  }});
-              }}
-
-              private final class SplashBridge {{
-                  @JavascriptInterface
-                  public void ready() {{
-                      releaseStartupCover();
-                  }}
               }}
 
               private void handleWebPermissionRequest(PermissionRequest request) {{
