@@ -2365,21 +2365,24 @@ jobs:
               if not is_fa_link:
                   return tag
 
-              return (
-                  tag[:href_match.start(2)]
-                  + "_offline_vendor/fontawesome/css/all.min.css"
-                  + tag[href_match.end(2):]
-              )
+              # Inline the stylesheet (fonts are embedded as base64), so icons do not
+              # depend on any separate file or folder inside the APK.
+              fa_state["inlined"] += 1
+              if fa_state["inlined"] > 1:
+                  return ""
+              return '<style id="webappstudio-fontawesome-offline">\n' + css_text + '\n</style>'
 
+          fa_state = {"inlined": 0}
           link_tag_re = re.compile(r"<link\b[^>]*>", re.IGNORECASE)
           html, replaced_links = link_tag_re.subn(replace_fontawesome_link, html)
+          replaced_links = fa_state["inlined"]
 
           if replaced_links == 0:
-              local_link = '<link rel="stylesheet" href="_offline_vendor/fontawesome/css/all.min.css">'
+              fa_style = '<style id="webappstudio-fontawesome-offline">\n' + css_text + '\n</style>'
               if re.search(r"</head\s*>", html, re.IGNORECASE):
-                  html = re.sub(r"</head\s*>", local_link + "\n</head>", html, count=1, flags=re.IGNORECASE)
+                  html = re.sub(r"</head\s*>", lambda _m: fa_style + "\n</head>", html, count=1, flags=re.IGNORECASE)
               else:
-                  html = local_link + "\n" + html
+                  html = fa_style + "\n" + html
 
           INDEX.write_text(html, encoding="utf-8")
 
@@ -2540,7 +2543,7 @@ jobs:
               if (entries.length > 80) entries.shift();
               if (panel) {
                 var output = panel.querySelector('#wasDiagOutput');
-                if (output) output.textContent = entries.join('\\n');
+                if (output) output.textContent = entries.join('\n');
               }
               try { console.error('[WebAppStudio diagnostic] ' + line); } catch (_) {}
             }
@@ -2563,7 +2566,7 @@ jobs:
               panel.appendChild(heading);
               panel.appendChild(output);
               document.body.appendChild(panel);
-              output.textContent = entries.join('\\n');
+              output.textContent = entries.join('\n');
             }
             window.addEventListener('error', function (event) {
               if (event && event.target && (event.target.src || event.target.href)) {
@@ -2688,6 +2691,15 @@ jobs:
                   targetSdk 34
                   versionCode 1
                   versionName '1.0'
+              }
+
+              // By default aapt IGNORES every assets folder whose name starts with "_"
+              // (the default pattern contains "<dir>_*"). That silently removed
+              // _offline_vendor/ (Font Awesome CSS + fonts, bundled CDN files) and
+              // _generated/ from the APK, so icons were missing. Same default
+              // pattern, without "<dir>_*":
+              androidResources {
+                  ignoreAssetsPattern '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
               }
           }
           EOF
