@@ -499,8 +499,9 @@ jobs:
               "@style/AppTheme"
           )
 
-          # Android 12+ native launch screen: show the app icon on a dark
-          # background, then the WebView shows the custom splash.
+          # Android 12+ requires a system launch splash. Restore the real
+          # launcher icon instead of a transparent drawable, while keeping the
+          # same dark background used by the custom HTML splash.
           res_values = root / "app/src/main/res/values"
           res_values.mkdir(parents=True, exist_ok=True)
           (res_values / "styles.xml").write_text('''<?xml version="1.0" encoding="utf-8"?>
@@ -508,6 +509,8 @@ jobs:
               <style name="AppTheme" parent="android:style/Theme.Material.NoActionBar">
                   <item name="android:windowBackground">#050302</item>
                   <item name="android:windowSplashScreenBackground">#050302</item>
+                  <item name="android:windowSplashScreenAnimatedIcon">@mipmap/ic_launcher</item>
+                  <item name="android:windowSplashScreenAnimationDuration">0</item>
               </style>
           </resources>
           ''', encoding="utf-8")
@@ -862,7 +865,7 @@ jobs:
               @Override
               protected void onCreate(Bundle savedInstanceState) {{
                   super.onCreate(savedInstanceState);
-                  // No native logo/cover: the HTML custom splash is the first app UI.
+                  // Keep WebView on the custom splash bootstrap until the page draws.
                   getWindow().setBackgroundDrawable(new ColorDrawable(Color.rgb(5, 3, 2)));
                   webView = new WebView(this);
                   webView.setBackgroundColor(Color.rgb(5, 3, 2));
