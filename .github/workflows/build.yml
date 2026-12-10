@@ -2814,12 +2814,12 @@ jobs:
         run: |
           set -euo pipefail
           APP_GRADLE="myapp/app/build.gradle"
-          DEP="androidx.core:core-splashscreen:1.2.0"
+          DEP="androidx.core:core-splashscreen:1.0.1"
           if ! grep -q "$DEP" "$APP_GRADLE"; then
             cat >> "$APP_GRADLE" <<'EOF'
 
           dependencies {
-              implementation 'androidx.core:core-splashscreen:1.2.0'
+              implementation 'androidx.core:core-splashscreen:1.0.1'
           }
           EOF
           fi
