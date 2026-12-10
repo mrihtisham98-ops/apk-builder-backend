@@ -499,18 +499,20 @@ jobs:
               "@style/AppTheme"
           )
 
-          # Android 12+ requires a system launch splash. Restore the real
-          # launcher icon instead of a transparent drawable, while keeping the
-          # same dark background used by the custom HTML splash.
+          # AndroidX keeps the genuine Android launch splash (with the app icon)
+          # visible until the WebView has actually rendered the custom HTML splash.
           res_values = root / "app/src/main/res/values"
           res_values.mkdir(parents=True, exist_ok=True)
           (res_values / "styles.xml").write_text('''<?xml version="1.0" encoding="utf-8"?>
           <resources>
-              <style name="AppTheme" parent="android:style/Theme.Material.NoActionBar">
+              <style name="AppTheme" parent="Theme.SplashScreen">
+                  <item name="windowSplashScreenBackground">#050302</item>
+                  <item name="windowSplashScreenAnimatedIcon">@mipmap/ic_launcher</item>
+                  <item name="windowSplashScreenAnimationDuration">0</item>
+                  <item name="postSplashScreenTheme">@style/AppTheme.Normal</item>
+              </style>
+              <style name="AppTheme.Normal" parent="android:style/Theme.Material.NoActionBar">
                   <item name="android:windowBackground">#050302</item>
-                  <item name="android:windowSplashScreenBackground">#050302</item>
-                  <item name="android:windowSplashScreenAnimatedIcon">@mipmap/ic_launcher</item>
-                  <item name="android:windowSplashScreenAnimationDuration">0</item>
               </style>
           </resources>
           ''', encoding="utf-8")
@@ -847,6 +849,7 @@ jobs:
 
           public class MainActivity extends Activity {{
               private WebView webView;
+              private volatile boolean wasNativeSplashReady = false;
               private ValueCallback<Uri[]> filePathCallback;
               private static final int FILE_CHOOSER_REQUEST_CODE = 1001;
               private static final int WAS_WEB_PERMISSION_REQUEST = 7302;
@@ -862,13 +865,34 @@ jobs:
               private static final boolean WAS_CAMERA_ENABLED = {str("camera" in detected_features).lower()};
               private static final boolean WAS_MICROPHONE_ENABLED = {str("microphone" in detected_features).lower()};
 
+              public class NativeSplashBridge {{
+                  @JavascriptInterface
+                  public void ready() {{
+                      runOnUiThread(() -> wasNativeSplashReady = true);
+                  }}
+              }}
+
               @Override
               protected void onCreate(Bundle savedInstanceState) {{
+                  // Install before Activity creation; keep Android's real launcher-icon
+                  // splash on screen until the custom HTML splash reports first render.
+                  androidx.core.splashscreen.SplashScreen nativeSplash =
+                      androidx.core.splashscreen.SplashScreen.installSplashScreen(this);
                   super.onCreate(savedInstanceState);
-                  // Keep WebView on the custom splash bootstrap until the page draws.
+                  nativeSplash.setKeepOnScreenCondition(() -> !wasNativeSplashReady);
+                  new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {{
+                      if (!wasNativeSplashReady) {{
+                          wasNativeSplashReady = true;
+                          if (webView != null) {{
+                              webView.evaluateJavascript(
+                                  "document.documentElement.classList.remove('was-splash-pending');", null);
+                          }}
+                      }}
+                  }}, 9000);
                   getWindow().setBackgroundDrawable(new ColorDrawable(Color.rgb(5, 3, 2)));
                   webView = new WebView(this);
                   webView.setBackgroundColor(Color.rgb(5, 3, 2));
+                  webView.addJavascriptInterface(new NativeSplashBridge(), "AndroidSplash");
 
                   WebSettings settings = webView.getSettings();
                   settings.setJavaScriptEnabled(true);
@@ -945,8 +969,8 @@ jobs:
                       }}
                   }});
 
-                  // Load the page directly; the injected custom splash runs
-                  // immediately after the opening body tag, before app content.
+                  // Load the page; the injected head bootstrap blocks app content
+                  // until the custom splash exists and Android has acknowledged it.
                   webView.loadUrl("https://appassets.androidplatform.net/assets/index.html");
               }}
 
@@ -2784,6 +2808,22 @@ jobs:
           echo "androidx.webkit:webkit:1.8.0 added to app/build.gradle."
           echo "--- Current dependencies in build.gradle ---"
           grep -A20 "^dependencies" "$BUILD_GRADLE" || true
+
+      - name: Add AndroidX Core SplashScreen dependency
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_GRADLE="myapp/app/build.gradle"
+          DEP="androidx.core:core-splashscreen:1.2.0"
+          if ! grep -q "$DEP" "$APP_GRADLE"; then
+            cat >> "$APP_GRADLE" <<'EOF'
+
+          dependencies {
+              implementation 'androidx.core:core-splashscreen:1.2.0'
+          }
+          EOF
+          fi
+          echo "Verified AndroidX Core SplashScreen dependency: $DEP"
 
       # ============================================================
       # Google AdMob (Google Mobile Ads SDK) — OLD DISABLED STEPS
