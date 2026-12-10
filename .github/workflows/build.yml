@@ -235,11 +235,22 @@ jobs:
           assets.mkdir(parents=True, exist_ok=True)
           java_dir.mkdir(parents=True, exist_ok=True)
 
-          source_files = sorted(p for p in project.rglob("*") if p.is_file())
+          # Backend deployment package is for Cloudflare only; it must never
+          # be copied into the user's generated Android APK.
+          def is_apk_project_file(path):
+              relative = path.relative_to(project)
+              return not relative.parts or relative.parts[0] != "backend-cloudflare"
+
+          source_files = sorted(p for p in project.rglob("*") if p.is_file() and is_apk_project_file(p))
           if not source_files:
               raise SystemExit("ERROR: Project ZIP contains no files.")
 
-          shutil.copytree(project, assets, dirs_exist_ok=True)
+          def ignore_backend_package(directory, names):
+              if Path(directory) == project:
+                  return {"backend-cloudflare"} if "backend-cloudflare" in names else set()
+              return set()
+
+          shutil.copytree(project, assets, dirs_exist_ok=True, ignore=ignore_backend_package)
 
           # Verify every uploaded file (including CSS/JS and nested assets)
           # exists in the APK assets folder with the same relative path/size.
@@ -2233,6 +2244,7 @@ jobs:
           from urllib.request import Request, urlopen
           from html import unescape
           import re
+          import base64
 
           ASSETS = Path("myapp/app/src/main/assets")
           INDEX = ASSETS / "index.html"
@@ -2316,6 +2328,12 @@ jobs:
               filename = downloaded.get(absolute_url)
               if not filename:
                   return match.group(0)
+              # Embed .woff2 directly in the CSS (base64). This removes every
+              # path / MIME-type / WebViewAssetLoader problem: the icon font can
+              # no longer fail to load separately from the stylesheet.
+              if filename.lower().endswith(".woff2"):
+                  font_bytes = (FONT_DIR / filename).read_bytes()
+                  return 'url(data:font/woff2;base64,' + base64.b64encode(font_bytes).decode("ascii") + ')'
               return 'url("../webfonts/' + filename + '")'
 
           css_text = FONT_URL_RE.sub(rewrite_font_url, css_text)
@@ -2603,6 +2621,9 @@ jobs:
                   el.remove();
                   return result || 'unknown';
                 })());
+                try {
+                  add('Font Awesome font check: solid=' + document.fonts.check('900 16px "Font Awesome 6 Free"') + ', brands=' + document.fonts.check('400 16px "Font Awesome 6 Brands"') + ', document.fonts.status=' + document.fonts.status);
+                } catch (_) {}
               }, 1800);
             });
             window.__webAppStudioDiagAdd = add;
