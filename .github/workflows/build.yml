@@ -496,7 +496,7 @@ jobs:
           application.set(f"{{{android_ns}}}label", app_name)
           application.set(
               f"{{{android_ns}}}theme",
-              "@android:style/Theme.Material.Light.NoActionBar"
+              "@android:style/Theme.Material.NoActionBar"
           )
           application.set(
               f"{{{android_ns}}}usesCleartextTraffic",
@@ -800,6 +800,14 @@ jobs:
           import android.net.Uri;
           import android.webkit.WebView;
           import android.webkit.WebViewClient;
+          import android.webkit.JavascriptInterface;
+          import android.graphics.Color;
+          import android.graphics.drawable.ColorDrawable;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.widget.FrameLayout;
+          import android.widget.ImageView;
           import android.webkit.WebChromeClient;
           import android.webkit.PermissionRequest;
           import android.webkit.GeolocationPermissions;
@@ -823,6 +831,7 @@ jobs:
 
           public class MainActivity extends Activity {{
               private WebView webView;
+              private View startupCover;
               private ValueCallback<Uri[]> filePathCallback;
               private static final int FILE_CHOOSER_REQUEST_CODE = 1001;
               private static final int WAS_WEB_PERMISSION_REQUEST = 7302;
@@ -841,8 +850,11 @@ jobs:
               @Override
               protected void onCreate(Bundle savedInstanceState) {{
                   super.onCreate(savedInstanceState);
+                  // Keep the Android launch surface dark while WebView loads.
+                  getWindow().setBackgroundDrawable(new ColorDrawable(Color.rgb(5, 3, 2)));
 
                   webView = new WebView(this);
+                  webView.setBackgroundColor(Color.rgb(5, 3, 2));
 
                   WebSettings settings = webView.getSettings();
                   settings.setJavaScriptEnabled(true);
@@ -860,7 +872,42 @@ jobs:
                               WebView view, WebResourceRequest request) {{
                           return assetLoader.shouldInterceptRequest(request.getUrl());
                       }}
+
+                      @Override
+                      public void onPageFinished(WebView view, String url) {{
+                          super.onPageFinished(view, url);
+                          // Fallback for custom splash scripts without the native-ready callback.
+                          releaseStartupCover();
+                      }}
                   }});
+
+                  webView.addJavascriptInterface(new SplashBridge(), "AndroidSplash");
+
+                  FrameLayout appRoot = new FrameLayout(this);
+                  appRoot.setBackgroundColor(Color.rgb(5, 3, 2));
+                  appRoot.addView(webView, new FrameLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT,
+                      ViewGroup.LayoutParams.MATCH_PARENT
+                  ));
+
+                  // Native first frame: app icon on the same dark splash background.
+                  FrameLayout nativeCover = new FrameLayout(this);
+                  nativeCover.setBackgroundColor(Color.rgb(5, 3, 2));
+                  ImageView launchLogo = new ImageView(this);
+                  launchLogo.setImageResource(R.mipmap.ic_launcher);
+                  launchLogo.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                  int launchLogoSize = (int) (152 * getResources().getDisplayMetrics().density);
+                  FrameLayout.LayoutParams logoParams = new FrameLayout.LayoutParams(
+                      launchLogoSize, launchLogoSize, Gravity.CENTER
+                  );
+                  nativeCover.addView(launchLogo, logoParams);
+                  startupCover = nativeCover;
+                  appRoot.addView(startupCover, new FrameLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT,
+                      ViewGroup.LayoutParams.MATCH_PARENT
+                  ));
+
+                  setContentView(appRoot);
 
                   webView.setWebChromeClient(new WebChromeClient() {{
                       @Override
@@ -916,8 +963,27 @@ jobs:
                       }}
                   }});
 
+                  // Attach the WebView and native cover BEFORE starting navigation.
+                  // This prevents the editor/home HTML from flashing before splash JS runs.
                   webView.loadUrl("https://appassets.androidplatform.net/assets/index.html");
-                  setContentView(webView);
+              }}
+
+              private void releaseStartupCover() {{
+                  runOnUiThread(() -> {{
+                      View cover = startupCover;
+                      if (cover != null) {{
+                          ViewGroup parent = (ViewGroup) cover.getParent();
+                          if (parent != null) parent.removeView(cover);
+                          startupCover = null;
+                      }}
+                  }});
+              }}
+
+              private final class SplashBridge {{
+                  @JavascriptInterface
+                  public void ready() {{
+                      releaseStartupCover();
+                  }}
               }}
 
               private void handleWebPermissionRequest(PermissionRequest request) {{
