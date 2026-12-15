@@ -3609,25 +3609,74 @@ jobs:
         run: |
           cd myapp
           chmod +x gradlew
-          ./gradlew assembleDebug
+          ./gradlew --no-daemon --stacktrace assembleDebug
 
-      - name: Upload APK to Public GitHub Release
+      # Verify the actual APK before publishing it. A successful Gradle task
+      # alone is not enough: the file must be a readable, signed Android APK.
+      - name: Verify APK package and signature
+        env:
+          BUILD_ID: ${{ github.event.client_payload.buildId }}
+        run: |
+          set -euo pipefail
+          SOURCE_APK="myapp/app/build/outputs/apk/debug/app-debug.apk"
+          APK="myapp/app/build/outputs/apk/debug/app-${BUILD_ID}.apk"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+
+          if [ ! -s "$SOURCE_APK" ]; then
+            echo "ERROR: APK file is missing or empty: $SOURCE_APK"
+            exit 1
+          fi
+
+          unzip -tq "$SOURCE_APK"
+          APKSIGNER="$(find "$SDK_ROOT/build-tools" -type f -name apksigner 2>/dev/null | sort -V | tail -n 1)"
+          if [ -z "$APKSIGNER" ]; then
+            echo "ERROR: Android apksigner tool was not found; refusing to publish an unverified APK."
+            exit 1
+          fi
+          "$APKSIGNER" verify --verbose "$SOURCE_APK"
+
+          AAPT="$(find "$SDK_ROOT/build-tools" -type f -name aapt 2>/dev/null | sort -V | tail -n 1)"
+          if [ -n "$AAPT" ]; then
+            BADGING="$("$AAPT" dump badging "$SOURCE_APK")"
+            PACKAGE_LINE="$(printf '%s\n' "$BADGING" | grep -m1 '^package:')"
+            if [ -z "$PACKAGE_LINE" ]; then
+              echo "ERROR: APK manifest/package metadata could not be read."
+              exit 1
+            fi
+            echo "APK package metadata: $PACKAGE_LINE"
+            printf '%s\n' "$BADGING" | grep -E '^(sdkVersion|targetSdkVersion):' || true
+          fi
+
+          cp "$SOURCE_APK" "$APK"
+          if [ ! -s "$APK" ]; then
+            echo "ERROR: Unique per-build APK copy could not be created."
+            exit 1
+          fi
+          echo "APK_VERIFIED=true" >> "$GITHUB_STEP_SUMMARY"
+          echo "Verified APK: $(basename "$APK")"
+          ls -lh "$APK"
+
+      - name: Upload APK to unique per-build GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           BUILD_ID: ${{ github.event.client_payload.buildId }}
         run: |
-          APK="myapp/app/build/outputs/apk/debug/app-debug.apk"
+          set -euo pipefail
+          APK="myapp/app/build/outputs/apk/debug/app-${BUILD_ID}.apk"
           TAG="apk-${BUILD_ID}"
 
-          if [ ! -f "$APK" ]; then
-            echo "ERROR: APK file not found."
+          if [ ! -s "$APK" ]; then
+            echo "ERROR: Verified APK file not found."
             exit 1
           fi
 
+          # Every build has its own UUID tag and unique asset filename.
+          # The backend resolves downloads by this exact build ID, never by
+          # selecting the latest/shared release asset.
           gh release create "$TAG" "$APK" \
             --repo "$GITHUB_REPOSITORY" \
             --title "APK ${BUILD_ID}" \
-            --notes "Your APK build is complete."
+            --notes "Verified APK for build ${BUILD_ID}."
 
       - name: Delete Temporary Build Branch
         if: always()
