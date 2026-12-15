@@ -478,7 +478,14 @@ jobs:
               legacy_download_permission = ET.SubElement(manifest, "uses-permission")
               legacy_download_permission.set(f"{{{android_ns}}}name", "android.permission.WRITE_EXTERNAL_STORAGE")
               legacy_download_permission.set(f"{{{android_ns}}}maxSdkVersion", "28")
-              print("Added legacy WRITE_EXTERNAL_STORAGE permission only for Android 9 and below; Android 10+ uses scoped MediaStore downloads.")
+              has_post_notifications = any(
+                  node.get(f"{{{android_ns}}}name") == "android.permission.POST_NOTIFICATIONS"
+                  for node in manifest.findall("uses-permission")
+              )
+              if not has_post_notifications:
+                  notification_download_permission = ET.SubElement(manifest, "uses-permission")
+                  notification_download_permission.set(f"{{{android_ns}}}name", "android.permission.POST_NOTIFICATIONS")
+              print("Added Downloads support: public Downloads folder, DownloadManager completion notification, and Android notification permission declaration.")
 
           native_permissions = {
               "camera": ["android.permission.CAMERA"],
@@ -1019,6 +1026,9 @@ jobs:
                       if (pendingGeoCallback != null && pendingGeoOrigin != null) pendingGeoCallback.invoke(pendingGeoOrigin, granted, false);
                       pendingGeoCallback = null;
                       pendingGeoOrigin = null;
+                  }} else if (requestCode == 7305) {{
+                      boolean granted = android.os.Build.VERSION.SDK_INT < 33 || checkSelfPermission("android.permission.POST_NOTIFICATIONS") == PackageManager.PERMISSION_GRANTED;
+                      Toast.makeText(this, granted ? "Download notifications enabled." : "Notifications are disabled; the file can still download. Check Downloads folder.", Toast.LENGTH_LONG).show();
                   }} else if (requestCode == WAS_DOWNLOAD_PERMISSION_REQUEST) {{
                       boolean granted = checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
                       if (granted && pendingDownloadBase64 != null) {{
@@ -1223,24 +1233,67 @@ jobs:
               )
               downloads_bridge = """              private class DownloadsBridge {
                   @android.webkit.JavascriptInterface
-                  public boolean download(String url, String filename) {
+                  public boolean requestNotificationPermission() {
+                      if (android.os.Build.VERSION.SDK_INT < 33 || checkSelfPermission("android.permission.POST_NOTIFICATIONS") == PackageManager.PERMISSION_GRANTED) return true;
                       runOnUiThread(() -> {
-                          try {
-                              android.app.DownloadManager manager = (android.app.DownloadManager) getSystemService(DOWNLOAD_SERVICE);
-                              android.app.DownloadManager.Request request = new android.app.DownloadManager.Request(Uri.parse(url));
-                              request.setTitle(filename == null || filename.isEmpty() ? "Download" : filename);
-                              request.setDescription("Downloading file");
-                              request.setNotificationVisibility(android.app.DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
-                              request.setAllowedOverMetered(true);
-                              request.setAllowedOverRoaming(false);
-                              manager.enqueue(request);
-                              Toast.makeText(MainActivity.this, "Download started", Toast.LENGTH_SHORT).show();
-                          } catch (Exception error) {
-                              android.util.Log.e("WebAppStudioDownload", "URL download failed", error);
-                              Toast.makeText(MainActivity.this, "Download failed: " + error.getMessage(), Toast.LENGTH_LONG).show();
-                          }
+                          try { requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 7305); }
+                          catch (Exception error) { android.util.Log.w("WebAppStudioDownload", "Notification permission prompt unavailable", error); }
                       });
                       return true;
+                  }
+
+                  @android.webkit.JavascriptInterface
+                  public long download(String url, String filename) {
+                      try {
+                          Uri uri = Uri.parse(url == null ? "" : url.trim());
+                          String scheme = uri.getScheme();
+                          if (uri.getHost() == null || !("https".equalsIgnoreCase(scheme) || "http".equalsIgnoreCase(scheme))) {
+                              android.util.Log.e("WebAppStudioDownload", "Rejected invalid download URL: " + url);
+                              return -1L;
+                          }
+                          String safeName = wasSanitizeDownloadName(filename);
+                          android.app.DownloadManager manager = (android.app.DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+                          if (manager == null) throw new IllegalStateException("Android DownloadManager is unavailable.");
+                          android.app.DownloadManager.Request request = new android.app.DownloadManager.Request(uri);
+                          request.setTitle(safeName);
+                          request.setDescription("Downloading to the Downloads folder");
+                          request.setMimeType(safeName.toLowerCase(java.util.Locale.ROOT).endsWith(".apk") ? "application/vnd.android.package-archive" : "application/octet-stream");
+                          request.setNotificationVisibility(android.app.DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+                          request.setDestinationInExternalPublicDir(android.os.Environment.DIRECTORY_DOWNLOADS, safeName);
+                          request.setAllowedOverMetered(true);
+                          request.setAllowedOverRoaming(false);
+                          request.addRequestHeader("User-Agent", "Mozilla/5.0 (Linux; Android) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36");
+                          long downloadId = manager.enqueue(request);
+                          runOnUiThread(() -> Toast.makeText(MainActivity.this, "Download added to Downloads: " + safeName, Toast.LENGTH_LONG).show());
+                          android.util.Log.i("WebAppStudioDownload", "DownloadManager queued id=" + downloadId + " file=" + safeName);
+                          return downloadId;
+                      } catch (Exception error) {
+                          android.util.Log.e("WebAppStudioDownload", "URL download enqueue failed", error);
+                          runOnUiThread(() -> Toast.makeText(MainActivity.this, "Download failed: " + error.getMessage(), Toast.LENGTH_LONG).show());
+                          return -1L;
+                      }
+                  }
+
+                  @android.webkit.JavascriptInterface
+                  public String getStatus(long downloadId) {
+                      android.database.Cursor cursor = null;
+                      try {
+                          android.app.DownloadManager manager = (android.app.DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+                          if (manager == null) return "NOT_FOUND|0|0|0";
+                          cursor = manager.query(new android.app.DownloadManager.Query().setFilterById(downloadId));
+                          if (cursor == null || !cursor.moveToFirst()) return "NOT_FOUND|0|0|0";
+                          int status = cursor.getInt(cursor.getColumnIndexOrThrow(android.app.DownloadManager.COLUMN_STATUS));
+                          int reason = cursor.getInt(cursor.getColumnIndexOrThrow(android.app.DownloadManager.COLUMN_REASON));
+                          long bytes = cursor.getLong(cursor.getColumnIndexOrThrow(android.app.DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR));
+                          long total = cursor.getLong(cursor.getColumnIndexOrThrow(android.app.DownloadManager.COLUMN_TOTAL_SIZE_BYTES));
+                          String state = status == android.app.DownloadManager.STATUS_SUCCESSFUL ? "SUCCESSFUL" : status == android.app.DownloadManager.STATUS_FAILED ? "FAILED" : status == android.app.DownloadManager.STATUS_RUNNING ? "RUNNING" : status == android.app.DownloadManager.STATUS_PAUSED ? "PAUSED" : "PENDING";
+                          return state + "|" + reason + "|" + bytes + "|" + total;
+                      } catch (Exception error) {
+                          android.util.Log.e("WebAppStudioDownload", "Download status query failed", error);
+                          return "FAILED|" + error.getMessage() + "|0|0";
+                      } finally {
+                          if (cursor != null) cursor.close();
+                      }
                   }
 
                   @android.webkit.JavascriptInterface
@@ -1315,7 +1368,7 @@ jobs:
                   java_code,
                   count=1
               )
-              print("Native DownloadsBridge generated: Blob/Base64 files saved to Downloads with MediaStore on Android 10+, legacy runtime permission only on Android 6-9.")
+              print("Native DownloadsBridge generated: URL downloads are queued in Android DownloadManager into public Downloads with completion notifications; Blob/Base64 files use MediaStore on Android 10+.")
 
           if "location" in detected_features:
               java_code = java_code.replace(
