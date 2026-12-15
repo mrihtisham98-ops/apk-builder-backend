@@ -478,6 +478,8 @@ jobs:
               legacy_download_permission = ET.SubElement(manifest, "uses-permission")
               legacy_download_permission.set(f"{{{android_ns}}}name", "android.permission.WRITE_EXTERNAL_STORAGE")
               legacy_download_permission.set(f"{{{android_ns}}}maxSdkVersion", "28")
+              install_permission = ET.SubElement(manifest, "uses-permission")
+              install_permission.set(f"{{{android_ns}}}name", "android.permission.REQUEST_INSTALL_PACKAGES")
               has_post_notifications = any(
                   node.get(f"{{{android_ns}}}name") == "android.permission.POST_NOTIFICATIONS"
                   for node in manifest.findall("uses-permission")
@@ -1272,6 +1274,67 @@ jobs:
                           runOnUiThread(() -> Toast.makeText(MainActivity.this, "Download failed: " + error.getMessage(), Toast.LENGTH_LONG).show());
                           return -1L;
                       }
+                  }
+
+                  private String downloadChannelId() { return "was_downloads"; }
+
+                  private void ensureDownloadChannel() {
+                      if (android.os.Build.VERSION.SDK_INT >= 26) {
+                          android.app.NotificationManager nm = (android.app.NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+                          if (nm != null && nm.getNotificationChannel(downloadChannelId()) == null) {
+                              nm.createNotificationChannel(new android.app.NotificationChannel(downloadChannelId(), "APK downloads", android.app.NotificationManager.IMPORTANCE_DEFAULT));
+                          }
+                      }
+                  }
+
+                  private int notificationId(long downloadId) { return (int)(810000L + Math.abs(downloadId % 90000L)); }
+
+                  @android.webkit.JavascriptInterface
+                  public void updateProgressNotification(long downloadId, String filename, long downloaded, long total) {
+                      try {
+                          ensureDownloadChannel();
+                          int percent = total > 0 ? (int)Math.max(0, Math.min(100, (downloaded * 100L) / total)) : 0;
+                          String safeName = wasSanitizeDownloadName(filename);
+                          android.app.Notification.Builder builder = android.os.Build.VERSION.SDK_INT >= 26
+                              ? new android.app.Notification.Builder(MainActivity.this, downloadChannelId())
+                              : new android.app.Notification.Builder(MainActivity.this);
+                          builder.setSmallIcon(android.R.drawable.stat_sys_download)
+                              .setContentTitle("Downloading " + safeName)
+                              .setContentText(total > 0 ? percent + "% · " + android.text.format.Formatter.formatFileSize(MainActivity.this, downloaded) + " / " + android.text.format.Formatter.formatFileSize(MainActivity.this, total) : "Downloading APK…")
+                              .setOngoing(true).setOnlyAlertOnce(true).setProgress(100, percent, total <= 0);
+                          android.app.NotificationManager nm = (android.app.NotificationManager)getSystemService(NOTIFICATION_SERVICE);
+                          if (nm != null) nm.notify(notificationId(downloadId), builder.build());
+                      } catch (Exception error) { android.util.Log.w("WebAppStudioDownload", "Progress notification update failed", error); }
+                  }
+
+                  @android.webkit.JavascriptInterface
+                  public void completeDownloadNotification(long downloadId, String filename, boolean isApk) {
+                      try {
+                          ensureDownloadChannel();
+                          android.app.DownloadManager manager = (android.app.DownloadManager)getSystemService(DOWNLOAD_SERVICE);
+                          Uri fileUri = manager == null ? null : manager.getUriForDownloadedFile(downloadId);
+                          String safeName = wasSanitizeDownloadName(filename);
+                          android.app.Notification.Builder builder = android.os.Build.VERSION.SDK_INT >= 26
+                              ? new android.app.Notification.Builder(MainActivity.this, downloadChannelId())
+                              : new android.app.Notification.Builder(MainActivity.this);
+                          builder.setSmallIcon(android.R.drawable.stat_sys_download_done)
+                              .setContentTitle(isApk ? "APK generated and downloaded" : "Download complete")
+                              .setContentText(safeName + " · Tap to " + (isApk ? "install" : "open"))
+                              .setAutoCancel(true).setOngoing(false).setOnlyAlertOnce(true);
+                          if (fileUri != null) {
+                              Intent openFile = new Intent(Intent.ACTION_VIEW);
+                              openFile.setDataAndType(fileUri, isApk ? "application/vnd.android.package-archive" : "application/octet-stream");
+                              openFile.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                              android.app.PendingIntent pending = android.app.PendingIntent.getActivity(MainActivity.this, notificationId(downloadId), openFile,
+                                  android.app.PendingIntent.FLAG_UPDATE_CURRENT | (android.os.Build.VERSION.SDK_INT >= 23 ? android.app.PendingIntent.FLAG_IMMUTABLE : 0));
+                              builder.setContentIntent(pending);
+                          }
+                          android.app.NotificationManager nm = (android.app.NotificationManager)getSystemService(NOTIFICATION_SERVICE);
+                          if (nm != null) {
+                              nm.cancel(notificationId(downloadId));
+                              nm.notify(notificationId(downloadId), builder.build());
+                          }
+                      } catch (Exception error) { android.util.Log.e("WebAppStudioDownload", "Completion notification failed", error); }
                   }
 
                   @android.webkit.JavascriptInterface
