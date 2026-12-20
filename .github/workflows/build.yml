@@ -153,7 +153,9 @@ jobs:
               "buildId": build_id,
               "appName": str(config.get("appName") or "App")[:60],
               "packageName": config.get("packageName") or "com.example.app",
-              "iconPath": detected_icon_path
+              "iconPath": detected_icon_path,
+              "versionCode": config.get("versionCode"),
+              "versionName": config.get("versionName") or "1.0.0"
           }
 
           (source_dir / "build-config.json").write_text(
