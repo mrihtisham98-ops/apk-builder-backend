@@ -2927,6 +2927,16 @@ jobs:
               "com.app.builder",
               config["packageName"]
           )
+          # Apply the actual Android version values from the build request.
+          import re
+          code = config.get("versionCode")
+          if isinstance(code, bool) or not isinstance(code, int) or not 1 <= code <= 2100000000:
+              raise ValueError("Invalid versionCode: expected integer 1..2100000000")
+          name = str(config.get("versionName") or "1.0.0")
+          if not re.fullmatch(r"[A-Za-z0-9._+ -]{1,32}", name):
+              raise ValueError("Invalid versionName; use letters, digits, spaces, dot, underscore, plus or hyphen")
+          content = content.replace("versionCode 1", "versionCode " + str(code), 1)
+          content = content.replace("versionName '1.0'", "versionName '" + name + "'", 1)
           gradle_file.write_text(content, encoding="utf-8")
           PY
         env:
