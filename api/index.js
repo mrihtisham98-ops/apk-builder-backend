@@ -386,6 +386,10 @@ app.post('/api/cloud-build-apk', async (req, res) => {
         }
 
         const { appName, packageName, iconBase64: appIcon, files } = req.body;
+        const versionCode = Number(req.body.versionCode ?? 1);
+        if (!Number.isInteger(versionCode) || versionCode < 1 || versionCode > 2100000000) {
+            return res.status(400).json({ success: false, error: 'Invalid versionCode.' });
+        }
         const adMob = req.body.adMob || { enabled: false };
 
         if (!appName || !packageName || !files) {
@@ -437,6 +441,8 @@ app.post('/api/cloud-build-apk', async (req, res) => {
             buildId,
             appName: String(appName).slice(0, 60),
             packageName,
+            versionCode,
+            versionName: String(req.body.versionName || '1.0.0'),
             iconPath: null
         };
 
