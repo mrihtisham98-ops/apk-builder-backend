@@ -236,6 +236,7 @@ app.post('/api/r2-upload-complete', async (req, res) => {
 
         const config = {
             buildId,
+            deviceId: String(req.body.deviceId || '').slice(0, 128),
             appName: String(appName || 'App').slice(0, 60),
             packageName: packageName || 'com.example.app',
             versionCode: Math.max(1, Number.parseInt(versionCode, 10) || Math.floor(Date.now() / 1000)),
@@ -826,70 +827,132 @@ app.post('/api/r2-delete-signing', async (req, res) => {
     }
 });
 
-// Stream only the APK/AAB belonging to the requested unique build ID.
-// The GitHub token remains server-side; clients never receive GitHub release
-// URLs or repository credentials. Each build is stored under its own release
-// tag: apk-<UUID>.
-app.get('/api/build-download/:buildId', async (req, res) => {
-    let upstreamStream = null;
+
+// ============================================================
+// WEB APP STUDIO PUSH NOTIFICATION DELIVERY (FCM HTTP v1)
+// Device tokens are stored in Cloudflare R2, not Vercel memory.
+// Secrets required in Vercel: FCM_SERVICE_ACCOUNT_JSON and
+// BUILD_EVENT_SECRET. R2 credentials are the existing R2 settings.
+// ============================================================
+function wasSafeDeviceId(value) {
+    return typeof value === 'string' && /^[A-Za-z0-9._:-]{8,128}$/.test(value);
+}
+function wasDeviceObjectKey(deviceId) {
+    return 'notifications/devices/' + crypto.createHash('sha256').update(deviceId).digest('hex') + '.json';
+}
+async function wasReadR2Text(key) {
+    const result = await r2Client.send(new GetObjectCommand({ Bucket: process.env.R2_BUCKET_NAME, Key: key }));
+    if (!result.Body) return null;
+    const chunks = [];
+    for await (const chunk of result.Body) chunks.push(Buffer.from(chunk));
+    return Buffer.concat(chunks).toString('utf8');
+}
+function wasBase64Url(value) {
+    return Buffer.from(value).toString('base64').replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
+}
+let wasFcmCachedToken = null;
+let wasFcmCachedUntil = 0;
+async function wasGetFcmAccessToken() {
+    if (wasFcmCachedToken && Date.now() < wasFcmCachedUntil - 60000) return wasFcmCachedToken;
+    const raw = process.env.FCM_SERVICE_ACCOUNT_JSON;
+    if (!raw) throw new Error('FCM_SERVICE_ACCOUNT_JSON is not configured in Vercel.');
+    let account;
+    try { account = JSON.parse(raw); } catch (_) { throw new Error('FCM_SERVICE_ACCOUNT_JSON is not valid JSON.'); }
+    if (!account.client_email || !account.private_key || !account.project_id) throw new Error('FCM service account is missing client_email, private_key or project_id.');
+    const now = Math.floor(Date.now() / 1000);
+    const header = wasBase64Url(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+    const claim = wasBase64Url(JSON.stringify({ iss: account.client_email, scope: 'https://www.googleapis.com/auth/firebase.messaging', aud: 'https://oauth2.googleapis.com/token', iat: now, exp: now + 3600 }));
+    const unsigned = header + '.' + claim;
+    const signature = crypto.sign('RSA-SHA256', Buffer.from(unsigned), account.private_key);
+    const assertion = unsigned + '.' + wasBase64Url(signature);
+    const response = await fetch('https://oauth2.googleapis.com/token', {
+        method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion })
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !data.access_token) throw new Error('Google OAuth token request failed: ' + (data.error_description || data.error || response.status));
+    wasFcmCachedToken = data.access_token;
+    wasFcmCachedUntil = Date.now() + Number(data.expires_in || 3600) * 1000;
+    return wasFcmCachedToken;
+}
+async function wasSendFcm(deviceToken, appName, buildType, buildId) {
+    const raw = process.env.FCM_SERVICE_ACCOUNT_JSON;
+    if (!raw) return { sent: false, reason: 'fcm_not_configured' };
+    const account = JSON.parse(raw);
+    const accessToken = await wasGetFcmAccessToken();
+    const appLabel = String(appName || 'Your app').slice(0, 60);
+    const kind = String(buildType || 'apk').toUpperCase() === 'AAB' ? 'AAB' : 'APK';
+    const response = await fetch(`https://fcm.googleapis.com/v1/projects/${encodeURIComponent(account.project_id)}/messages:send`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer ' + accessToken, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: {
+            token: deviceToken,
+            notification: { title: 'Web App Studio', body: `${appLabel} · ${kind} build complete` },
+            data: { type: 'build_complete', buildId: String(buildId), appName: appLabel, buildType: kind.toLowerCase() },
+            android: { priority: 'HIGH', notification: { channel_id: 'web_app_studio_builds', tag: 'was-build-' + String(buildId) } }
+        } })
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error('FCM send failed: ' + (payload.error?.message || response.status));
+    return { sent: true, messageName: payload.name || null };
+}
+
+app.post('/api/notifications/register', async (req, res) => {
     try {
-        const buildId = String(req.params.buildId || '');
-        if (!/^[a-f0-9-]{36}$/i.test(buildId)) {
-            return res.status(400).json({ success: false, error: 'Invalid build ID.' });
+        const { deviceId, fcmToken, appPackage } = req.body || {};
+        if (!wasSafeDeviceId(deviceId) || typeof fcmToken !== 'string' || fcmToken.length < 40 || fcmToken.length > 4096) {
+            return res.status(400).json({ success: false, error: 'A valid deviceId and FCM token are required.' });
         }
-        if (!GITHUB_TOKEN) {
-            return res.status(500).json({ success: false, error: 'GITHUB_TOKEN is not configured.' });
-        }
-
-        const requestedBuildType = String(req.query.buildType || 'apk').toLowerCase() === 'aab' ? 'aab' : 'apk';
-        const tag = `apk-${buildId}`;
-        const releaseResponse = await github.get(`${API}/releases/tags/${tag}`, { timeout: 15000 });
-        const assets = Array.isArray(releaseResponse.data.assets) ? releaseResponse.data.assets : [];
-        const selectedAsset = assets.find(asset => String(asset.name || '').toLowerCase().endsWith(`.${requestedBuildType}`));
-        if (!selectedAsset || !selectedAsset.url) {
-            return res.status(404).json({ success: false, error: `No ${requestedBuildType.toUpperCase()} file exists for this build.` });
-        }
-
-        const fileName = String(selectedAsset.name || `build-${buildId}.${requestedBuildType}`).replace(/[\\/:*?"<>|\r\n]/g, '_');
-        const binaryResponse = await axios.get(selectedAsset.url, {
-            responseType: 'stream',
-            timeout: 120000,
-            maxRedirects: 5,
-            headers: {
-                Authorization: `Bearer ${GITHUB_TOKEN}`,
-                Accept: 'application/octet-stream',
-                'X-GitHub-Api-Version': '2022-11-28',
-                'User-Agent': 'Web-App-Studio-Build-Downloader'
-            }
-        });
-        upstreamStream = binaryResponse.data;
-
-        res.status(200);
-        res.setHeader('Content-Type', requestedBuildType === 'apk' ? 'application/vnd.android.package-archive' : 'application/octet-stream');
-        res.setHeader('Content-Disposition', `attachment; filename="${fileName}"; filename*=UTF-8''${encodeURIComponent(fileName)}`);
-        res.setHeader('Cache-Control', 'private, no-store, max-age=0');
-        res.setHeader('X-Content-Type-Options', 'nosniff');
-        res.setHeader('X-WAS-Build-ID', buildId);
-        if (Number.isFinite(Number(selectedAsset.size)) && Number(selectedAsset.size) > 0) {
-            res.setHeader('Content-Length', String(selectedAsset.size));
-        }
-        upstreamStream.on('error', error => {
-            console.error('Build download stream error:', error.message);
-            if (!res.headersSent) res.status(502).json({ success: false, error: 'Could not stream the build file.' });
-            else res.destroy(error);
-        });
-        upstreamStream.pipe(res);
-        res.on('close', () => {
-            if (!res.writableEnded && upstreamStream && typeof upstreamStream.destroy === 'function') upstreamStream.destroy();
-        });
+        const required = ['R2_ACCOUNT_ID', 'R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY', 'R2_BUCKET_NAME'];
+        const missing = required.filter(name => !process.env[name]);
+        if (missing.length) return res.status(503).json({ success: false, error: 'R2 notification storage is not configured: ' + missing.join(', ') });
+        const record = { deviceId, fcmToken, appPackage: String(appPackage || '').slice(0, 160), updatedAt: new Date().toISOString() };
+        await r2Client.send(new PutObjectCommand({ Bucket: process.env.R2_BUCKET_NAME, Key: wasDeviceObjectKey(deviceId), Body: JSON.stringify(record), ContentType: 'application/json' }));
+        return res.json({ success: true, registered: true });
     } catch (error) {
-        console.error('Per-build download error:', error.response?.data || error.message);
-        if (upstreamStream && typeof upstreamStream.destroy === 'function') upstreamStream.destroy();
-        if (!res.headersSent) {
-            const status = error.response?.status === 404 ? 404 : 502;
-            return res.status(status).json({ success: false, error: status === 404 ? 'Build release was not found.' : 'Build file download failed. Please retry.' });
+        console.error('FCM device registration failed:', error.message);
+        return res.status(500).json({ success: false, error: 'Could not register notification device.' });
+    }
+});
+
+app.post('/api/notifications/unregister', async (req, res) => {
+    try {
+        const deviceId = String((req.body || {}).deviceId || '');
+        if (!wasSafeDeviceId(deviceId)) return res.status(400).json({ success: false, error: 'A valid deviceId is required.' });
+        await r2Client.send(new DeleteObjectCommand({ Bucket: process.env.R2_BUCKET_NAME, Key: wasDeviceObjectKey(deviceId) }));
+        return res.json({ success: true, unregistered: true });
+    } catch (error) {
+        console.error('FCM device unregister failed:', error.message);
+        return res.status(500).json({ success: false, error: 'Could not unregister notification device.' });
+    }
+});
+
+// Called only by the GitHub Actions workflow. This works after the editor
+// process has closed; GitHub Actions sends the event directly to Vercel.
+app.post('/api/build-event', async (req, res) => {
+    try {
+        const supplied = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+        const expected = String(process.env.BUILD_EVENT_SECRET || '');
+        if (!expected || supplied !== expected) return res.status(401).json({ success: false, error: 'Unauthorized build event.' });
+        const body = req.body || {};
+        const buildId = String(body.buildId || '');
+        const deviceId = String(body.deviceId || '');
+        const status = String(body.status || '').toLowerCase();
+        if (!/^[a-f0-9-]{36}$/i.test(buildId) || !wasSafeDeviceId(deviceId) || !['success', 'failure', 'cancelled'].includes(status)) {
+            return res.status(400).json({ success: false, error: 'Invalid build event payload.' });
         }
-        res.destroy(error);
+        const appName = String(body.appName || 'Your app').slice(0, 60);
+        const buildType = String(body.buildType || 'apk').toLowerCase() === 'aab' ? 'aab' : 'apk';
+        if (status !== 'success') return res.json({ success: true, notification: 'not_sent', reason: status });
+        const recordText = await wasReadR2Text(wasDeviceObjectKey(deviceId));
+        if (!recordText) return res.json({ success: true, notification: 'not_sent', reason: 'device_not_registered' });
+        const record = JSON.parse(recordText);
+        const delivery = await wasSendFcm(record.fcmToken, appName, buildType, buildId);
+        return res.json({ success: true, notification: delivery.sent ? 'sent' : 'not_configured', reason: delivery.reason || null });
+    } catch (error) {
+        console.error('Build notification event failed:', error.message);
+        // Notification failure must never change the APK build result.
+        return res.status(200).json({ success: false, notification: 'failed', error: error.message });
     }
 });
 
@@ -904,29 +967,34 @@ app.get('/api/build-status/:buildId', async (req, res) => {
         }
 
         const tag = `apk-${buildId}`;
+        const requestedBuildType = String(req.query.buildType || 'apk').toLowerCase() === 'aab' ? 'aab' : 'apk';
         try {
             const releaseResponse = await github.get(`${API}/releases/tags/${tag}`, { timeout: 15000 });
             const assets = releaseResponse.data.assets || [];
-            const apk = assets.find(asset => asset.name.endsWith('.apk'));
-            const aab = assets.find(asset => asset.name.endsWith('.aab'));
-            if (apk) {
-                const requestedBuildType = String(req.query.buildType || 'apk').toLowerCase() === 'aab' ? 'aab' : 'apk';
-                const selectedAsset = requestedBuildType === 'aab' ? aab : apk;
-                if (requestedBuildType === 'aab' && !aab) {
-                    return res.json({ success: true, status: 'building', message: 'APK is published; waiting for the AAB asset.', currentStep: 'Publishing AAB...' });
+            const apk = assets.find(asset => String(asset.name || '').toLowerCase().endsWith('.apk'));
+            const aab = assets.find(asset => String(asset.name || '').toLowerCase().endsWith('.aab'));
+            const selectedAsset = requestedBuildType === 'aab' ? aab : apk;
+
+            // A release asset URL points directly to the file download, not the
+            // GitHub Release page. Keep the exact published filename for mobile
+            // download managers and local build history.
+            if (selectedAsset) {
+                // GitHub's asset digest and byte size describe the original uploaded binary.
+                // Never substitute an Actions artifact archive or a release page for an AAB.
+                const digest = String(selectedAsset.digest || '').toLowerCase();
+                if (requestedBuildType === 'aab' && (!/^sha256:[0-9a-f]{64}$/.test(digest) || !Number.isSafeInteger(selectedAsset.size) || selectedAsset.size <= 0)) {
+                    return res.json({ success: true, status: 'failed', error: 'AAB release is missing its SHA-256 digest or size. Rebuild with the updated workflow.' });
                 }
                 return res.json({
                     success: true,
                     status: 'completed',
                     buildType: requestedBuildType,
-                    // The browser/Android client downloads through our backend.
-                    // This route resolves only apk-${buildId}, so concurrent users
-                    // cannot accidentally receive another build's asset.
-                    downloadUrl: `${String(process.env.PUBLIC_BACKEND_URL || `https://${req.get('host')}`).replace(/\/+$/, '')}/api/build-download/${encodeURIComponent(buildId)}?buildType=${encodeURIComponent(requestedBuildType)}`,
-                    apkDownloadUrl: apk ? `${String(process.env.PUBLIC_BACKEND_URL || `https://${req.get('host')}`).replace(/\/+$/, '')}/api/build-download/${encodeURIComponent(buildId)}?buildType=apk` : null,
-                    aabDownloadUrl: aab ? `${String(process.env.PUBLIC_BACKEND_URL || `https://${req.get('host')}`).replace(/\/+$/, '')}/api/build-download/${encodeURIComponent(buildId)}?buildType=aab` : null,
+                    downloadUrl: selectedAsset.browser_download_url,
+                    apkDownloadUrl: apk ? apk.browser_download_url : null,
+                    aabDownloadUrl: aab ? aab.browser_download_url : null,
                     fileName: selectedAsset.name,
-                    buildId
+                    fileSize: selectedAsset.size,
+                    sha256: digest.startsWith('sha256:') ? digest.slice(7) : ''
                 });
             }
         } catch (error) {
@@ -951,18 +1019,35 @@ app.get('/api/build-status/:buildId', async (req, res) => {
             });
         }
 
-        // Report active step progress when building
+        // Derive a useful step-based progress estimate from GitHub Actions.
+        // GitHub does not expose byte-level Gradle progress; this is an
+        // honest workflow-step percentage, not a fabricated compile percentage.
         if (run.status !== 'completed') {
             let currentStep = '';
+            let progress = 0;
             try {
                 const jobsResp = await github.get(`${API}/actions/runs/${run.id}/jobs`, {
                     params: { per_page: 50 },
                     timeout: 12000
                 });
-                const activeJob = (jobsResp.data?.jobs || []).find(j => j.status === 'in_progress') || (jobsResp.data?.jobs || [])[0];
-                const runningStep = activeJob && (activeJob.steps || []).find(s => s.status === 'in_progress');
+                const jobs = jobsResp.data?.jobs || [];
+                const activeJob = jobs.find(j => j.status === 'in_progress') || jobs.find(j => j.status === 'queued') || jobs[0];
+                const allSteps = jobs.flatMap(job => (job.steps || []).map(step => ({ ...step, jobName: job.name || '' })));
+                const completedSteps = allSteps.filter(step =>
+                    ['completed'].includes(step.status) &&
+                    ['success', 'skipped'].includes(step.conclusion)
+                ).length;
+                const runningStep = allSteps.find(step => step.status === 'in_progress');
+                const totalSteps = allSteps.length;
+                if (totalSteps) {
+                    progress = Math.max(0, Math.min(99, Math.round(
+                        ((completedSteps + (runningStep ? 0.5 : 0)) / totalSteps) * 100
+                    )));
+                }
                 if (runningStep && runningStep.name) {
-                    currentStep = `${activeJob.name ? activeJob.name + ' → ' : ''}${runningStep.name}`;
+                    currentStep = `${runningStep.jobName ? runningStep.jobName + ' → ' : ''}${runningStep.name}`;
+                } else if (activeJob && activeJob.name) {
+                    currentStep = activeJob.name;
                 }
             } catch (_) {}
 
@@ -971,18 +1056,28 @@ app.get('/api/build-status/:buildId', async (req, res) => {
                 status: run.status === 'queued' ? 'queued' : 'building',
                 message: run.status === 'queued' ? 'Your APK build is queued in GitHub Actions.' : 'Your APK is being generated.',
                 currentStep,
+                progress,
                 workflowName: run.name || 'Build Real APK',
                 runUrl: run.html_url
             });
         }
 
         if (run.conclusion === 'success') {
+            if (requestedBuildType === 'aab') {
+                return res.json({
+                    success: true,
+                    status: 'failed',
+                    error: 'This Build.yml completed successfully but did not publish an AAB file. The current workflow only generates an APK.',
+                    message: 'AAB build is not configured in the current GitHub Actions workflow.'
+                });
+            }
             // Release creation can lag a few seconds after the workflow completes.
             return res.json({
                 success: true,
                 status: 'building',
                 message: 'Build succeeded; APK release is being published.',
                 currentStep: 'Publishing APK Release...',
+                progress: 99,
                 workflowName: run.name || 'Build Real APK',
                 runUrl: run.html_url
             });
