@@ -234,12 +234,16 @@ app.post('/api/r2-upload-complete', async (req, res) => {
             });
         }
 
+        const parsedVersionCode = Number(versionCode);
+        if (!Number.isInteger(parsedVersionCode) || parsedVersionCode < 1 || parsedVersionCode > 2100000000) {
+            return res.status(400).json({ success: false, error: 'Invalid versionCode; use an integer from 1 to 2100000000.' });
+        }
         const config = {
             buildId,
             deviceId: String(req.body.deviceId || '').slice(0, 128),
             appName: String(appName || 'App').slice(0, 60),
             packageName: packageName || 'com.example.app',
-            versionCode: Math.max(1, Number.parseInt(versionCode, 10) || Math.floor(Date.now() / 1000)),
+            versionCode: parsedVersionCode,
             versionName: String(versionName || '1.0.0').slice(0, 32),
             adMob: adMob || { enabled: false },
             r2ZipKey: fileKey,
