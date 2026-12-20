@@ -478,8 +478,6 @@ jobs:
               legacy_download_permission = ET.SubElement(manifest, "uses-permission")
               legacy_download_permission.set(f"{{{android_ns}}}name", "android.permission.WRITE_EXTERNAL_STORAGE")
               legacy_download_permission.set(f"{{{android_ns}}}maxSdkVersion", "28")
-              install_permission = ET.SubElement(manifest, "uses-permission")
-              install_permission.set(f"{{{android_ns}}}name", "android.permission.REQUEST_INSTALL_PACKAGES")
               has_post_notifications = any(
                   node.get(f"{{{android_ns}}}name") == "android.permission.POST_NOTIFICATIONS"
                   for node in manifest.findall("uses-permission")
