@@ -923,6 +923,7 @@ jobs:
                   }}, 9000);
                   getWindow().setBackgroundDrawable(new ColorDrawable(Color.rgb(5, 3, 2)));
                   webView = new WebView(this);
+                  webView.setLayerType(android.view.View.LAYER_TYPE_NONE, null);
                   webView.setBackgroundColor(Color.rgb(5, 3, 2));
                   webView.addJavascriptInterface(new NativeSplashBridge(), "AndroidSplash");
 
@@ -1595,54 +1596,6 @@ jobs:
           print("Custom icon enabled:", icon_enabled)
           PY
 
-      # Galaxy Fury: detect the game loader even if the editor rewrote its import map.
-      - name: Bundle Galaxy Fury Three.js for offline WebView
-        shell: bash
-        run: |
-          set -euo pipefail
-          ASSETS="myapp/app/src/main/assets"
-          if ! grep -q "const modules=" "$ASSETS/index.html"; then
-            echo "Static Galaxy Fury loader not found; skipping game-specific step."
-            exit 0
-          fi
-          WORK="$(mktemp -d)"
-          npm install --prefix "$WORK" --no-audit --no-fund three@0.174.0 esbuild@0.25.0
-          cat > "$WORK/entry.js" <<'EOF'
-          import * as THREE from 'three';
-          import * as env from 'three/addons/environments/RoomEnvironment.js';
-          import * as utils from 'three/addons/utils/BufferGeometryUtils.js';
-          window.GalaxyThree = { THREE, env, utils };
-          EOF
-          "$WORK/node_modules/.bin/esbuild" "$WORK/entry.js" --bundle --format=iife --platform=browser --target=es2020 --outfile="$WORK/bundle.js"
-          python - "$ASSETS" "$WORK/bundle.js" <<'PY'
-          import sys, re, shutil
-          from pathlib import Path
-          assets = Path(sys.argv[1])
-          p = assets / 'index.html'
-          html = p.read_text(encoding='utf-8')
-          loader = "const [THREE,env,utils]=await Promise.all([import('three'),import('three/addons/environments/RoomEnvironment.js'),import('three/addons/utils/BufferGeometryUtils.js')]);"
-          if html.count(loader) != 1:
-              raise SystemExit('ERROR: Galaxy Fury static loader not recognized.')
-          html = html.replace(loader, 'const { THREE, env, utils } = window.GalaxyThree;', 1)
-          html, n = re.subn(r'<script\b[^>]*\btype=["\']importmap["\'][^>]*>.*?</script\s*>', '', html, count=1, flags=re.I|re.S)
-          if n != 1:
-              raise SystemExit('ERROR: Galaxy Fury import map missing.')
-          # Move the entire game script out of HTML before generic HTML rewriting.
-          pattern = re.compile(r'<script>\s*(\(async function\(\)\{(?:(?!</script\s*>).)*?const modules=(?:(?!</script\s*>).)*?)</script\s*>', re.I|re.S)
-          matches = list(pattern.finditer(html))
-          if len(matches) != 1:
-              raise SystemExit('ERROR: Expected exactly one Galaxy Fury game script.')
-          m = matches[0]
-          game = m.group(1)
-          (assets / 'galaxy-game-local.js').write_text(game, encoding='utf-8')
-          html = html[:m.start()] + '<script src="./galaxy-three-offline.js"></script><script src="./galaxy-game-local.js"></script>' + html[m.end():]
-          shutil.copyfile(sys.argv[2], assets / 'galaxy-three-offline.js')
-          p.write_text(html, encoding='utf-8')
-          print('Galaxy Fury: local game and Three.js installed.')
-          PY
-          node --check "$ASSETS/galaxy-game-local.js"
-          node --check "$ASSETS/galaxy-three-offline.js"
-
       # ============================================================
       # COMPILE TAILWIND LOCALLY
       # The Tailwind Play CDN is a browser-side runtime compiler.
@@ -1832,6 +1785,90 @@ jobs:
       # This step never fails the build on download errors — it
       # only reports them.
       # ============================================================
+      # Galaxy-style Three.js import-map projects: package the pinned library
+      # at build time, without rewriting the user's game modules.
+      - name: Bundle Three.js game runtime locally
+        run: |
+          set -euo pipefail
+          python3 - <<'PY3'
+          from pathlib import Path
+          import json, re, os
+          p = Path('myapp/app/src/main/assets/index.html')
+          html = p.read_text(encoding='utf-8')
+          pattern = re.compile(r'<script\b[^>]*type=["\']importmap["\'][^>]*>(.*?)</script\s*>', re.I | re.S)
+          matches = list(pattern.finditer(html))
+          if len(matches) != 1:
+              print('Three.js game bundling: no unique import map; leaving project unchanged.')
+              raise SystemExit(0)
+          m = matches[0]
+          try: imports = json.loads(m.group(1)).get('imports', {})
+          except (ValueError, AttributeError): raise SystemExit('Invalid import map')
+          expected = {'three':'https://cdn.jsdelivr.net/npm/three@0.174.0/build/three.module.js', 'three/addons/':'https://cdn.jsdelivr.net/npm/three@0.174.0/examples/jsm/'}
+          if imports != expected:
+              print('Three.js game bundling: different import map; leaving unchanged.')
+              raise SystemExit(0)
+          expr = "Promise.all([import('three'),import('three/addons/environments/RoomEnvironment.js'),import('three/addons/utils/BufferGeometryUtils.js')])"
+          if html.count(expr) != 1:
+              raise SystemExit('Three.js game loader differs from supported pattern; refusing unsafe rewrite.')
+          # Do not silently remove an import map used by other imports.
+          remainder = html[:m.start()] + html[m.end():]
+          remainder = remainder.replace(expr, '', 1)
+          if re.search(r"(?:import\s*\(\s*['\"]three(?:/|['\"])|from\s*['\"]three(?:/|['\"]))", remainder):
+              raise SystemExit('Additional Three.js imports detected; unsupported import map usage.')
+          Path(os.environ['RUNNER_TEMP'], 'was-three-enabled').write_text('1')
+          PY3
+          if [ ! -f "$RUNNER_TEMP/was-three-enabled" ]; then exit 0; fi
+          WORK="$(mktemp -d)"
+          trap 'rm -rf "$WORK"' EXIT
+          cd "$WORK"
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund --save-exact three@0.174.0 esbuild@0.25.0
+          cat > entry.js <<'JS'
+          import * as THREE from 'three';
+          import * as env from 'three/addons/environments/RoomEnvironment.js';
+          import * as utils from 'three/addons/utils/BufferGeometryUtils.js';
+          export { THREE, env, utils };
+          JS
+          ./node_modules/.bin/esbuild entry.js --bundle --format=iife --global-name=WASGameThree --platform=browser --target=es2020 --outfile="$GITHUB_WORKSPACE/myapp/app/src/main/assets/was-game-three.js"
+          cd "$GITHUB_WORKSPACE"
+          python3 - <<'PY3'
+          from pathlib import Path
+          import re
+          p = Path('myapp/app/src/main/assets/index.html')
+          html = p.read_text(encoding='utf-8')
+          pattern = re.compile(r'<script\b[^>]*type=["\']importmap["\'][^>]*>.*?</script\s*>', re.I | re.S)
+          html, n = pattern.subn('<script src="was-game-three.js"></script>', html, count=1)
+          assert n == 1
+          expr = "Promise.all([import('three'),import('three/addons/environments/RoomEnvironment.js'),import('three/addons/utils/BufferGeometryUtils.js')])"
+          assert html.count(expr) == 1
+          html = html.replace(expr, 'Promise.resolve([WASGameThree.THREE,WASGameThree.env,WASGameThree.utils])', 1)
+          p.write_text(html, encoding='utf-8')
+          print('Bundled Three.js 0.174.0 and game addons into local was-game-three.js')
+          PY3
+          # Keep the game program out of HTML rewriting passes. The pinned
+          # esbuild installation above also checks/transpiles the game for WebView.
+          python3 - <<'PY3'
+          from pathlib import Path
+          import re
+          root = Path('myapp/app/src/main/assets')
+          p = root / 'index.html'
+          html = p.read_text(encoding='utf-8')
+          pattern = re.compile(r'(<script\b[^>]*>)([\s\S]*?)(</script\s*>)', re.I)
+          matches = [m for m in pattern.finditer(html) if 'const modules={' in m.group(2) and "load('game-main')" in m.group(2)]
+          if len(matches) != 1:
+              raise SystemExit('ERROR: expected exactly one Galaxy game script; refusing unsafe rewrite')
+          m = matches[0]
+          (root / 'was-galaxy-source.js').write_text(m.group(2), encoding='utf-8')
+          # Replace only after the game has been successfully transformed below.
+          (root / 'was-galaxy-index.tmp').write_text(html[:m.start()] + '<script src="was-galaxy-game.js"></script>' + html[m.end():], encoding='utf-8')
+          PY3
+          "$WORK/node_modules/.bin/esbuild" "$GITHUB_WORKSPACE/myapp/app/src/main/assets/was-galaxy-source.js" --target=chrome80 --charset=utf8 --legal-comments=inline --outfile="$GITHUB_WORKSPACE/myapp/app/src/main/assets/was-galaxy-game.js"
+          node --check myapp/app/src/main/assets/was-galaxy-game.js
+          test -s myapp/app/src/main/assets/was-game-three.js
+          mv myapp/app/src/main/assets/was-galaxy-index.tmp myapp/app/src/main/assets/index.html
+          rm myapp/app/src/main/assets/was-galaxy-source.js
+          echo 'Galaxy game and pinned Three.js are packaged as local scripts.'
+
       - name: Offline Dependency Bundling
         env:
           PYTHONUNBUFFERED: "1"
@@ -2932,6 +2969,41 @@ jobs:
           print("Source project HTML remains unchanged.")
           PYDIAG
 
+      - name: Validate final inline JavaScript syntax
+        run: |
+          set -euo pipefail
+          python3 - <<'PY3'
+          from html.parser import HTMLParser
+          from pathlib import Path
+          import subprocess, tempfile, json
+          class Scripts(HTMLParser):
+              def __init__(self):
+                  super().__init__(convert_charrefs=False)
+                  self.items=[]; self.active=None
+              def handle_starttag(self, tag, attrs):
+                  if tag.lower()=='script':
+                      a=dict(attrs); typ=(a.get('type') or '').strip().lower()
+                      self.active=None
+                      if not a.get('src') and typ in ('', 'text/javascript', 'application/javascript'):
+                          self.items.append([]); self.active=self.items[-1]
+              def handle_data(self, data):
+                  if self.active is not None: self.active.append(data)
+              def handle_endtag(self, tag):
+                  if tag.lower()=='script': self.active=None
+          root=Path('myapp/app/src/main/assets')
+          checker="const fs=require('fs'),vm=require('vm');new vm.Script(fs.readFileSync(process.argv[1],'utf8'),{filename:process.argv[2]});"
+          for html in root.rglob('*.html'):
+              parser=Scripts(); parser.feed(html.read_text(encoding='utf-8')); parser.close()
+              for i, parts in enumerate(parser.items,1):
+                  source=''.join(parts)
+                  if not source.strip(): continue
+                  with tempfile.NamedTemporaryFile(mode='w',suffix='.js',encoding='utf-8') as f:
+                      f.write(source); f.flush()
+                      label=str(html.relative_to(root))+' inline script '+str(i)
+                      r=subprocess.run(['node','-e',checker,f.name,label])
+                      if r.returncode: raise SystemExit('Invalid JavaScript in '+label)
+          print('Classic inline script syntax checks passed (not a runtime test).')
+          PY3
       - name: Create Gradle Project
         run: |
           mkdir -p myapp/app
