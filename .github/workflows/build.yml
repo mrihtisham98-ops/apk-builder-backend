@@ -182,6 +182,10 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - name: Install Android SDK 36
+        run: |
+          sdkmanager "platforms;android-36" "build-tools;36.0.0"
+
       - name: Install Python Image Support
         run: pip install Pillow
 
@@ -2156,7 +2160,14 @@ jobs:
               html_dir = html_file.parent
               base_url = None  # No document base URL — only absolute URLs.
 
-              new_html = original
+              # Never run HTML attribute/CSS regexes over JavaScript or JSON.
+              # Keep script opening tags visible so external src can be localized.
+              script_bodies = []
+              def protect_script(match):
+                  token = "WAS_PROTECTED_SCRIPT_BODY_" + str(len(script_bodies)) + "_END"
+                  script_bodies.append(match.group(2))
+                  return match.group(1) + token + match.group(3)
+              new_html = re.sub(r'(<script\b[^>]*>)([\s\S]*?)(</script\s*>)', protect_script, original, flags=re.I)
 
               # Detect unsupported patterns for the report.
               if SCRIPT_MODULE_RE.search(original):
@@ -2269,6 +2280,8 @@ jobs:
                   inline_style_repl, new_html
               )
 
+              for index, body in enumerate(script_bodies):
+                  new_html = new_html.replace("WAS_PROTECTED_SCRIPT_BODY_" + str(index) + "_END", body, 1)
               if new_html != original:
                   try:
                       html_file.write_text(new_html, encoding="utf-8")
@@ -2879,7 +2892,7 @@ jobs:
 
           cat > myapp/build.gradle <<'EOF'
           plugins {
-              id 'com.android.application' version '8.1.0' apply false
+              id 'com.android.application' version '8.10.1' apply false
           }
           EOF
 
@@ -3709,11 +3722,11 @@ jobs:
           android.enableJetifier=true
           EOF
 
-      - name: Install Gradle 8.0
+      - name: Install Gradle 8.11.1
         run: |
-          curl -fsSL https://services.gradle.org/distributions/gradle-8.0-bin.zip -o /tmp/gradle.zip
+          curl -fsSL https://services.gradle.org/distributions/gradle-8.11.1-bin.zip -o /tmp/gradle.zip
           unzip -q /tmp/gradle.zip -d /tmp
-          /tmp/gradle-8.0/bin/gradle wrapper --gradle-version 8.0 --project-dir myapp
+          /tmp/gradle-8.11.1/bin/gradle wrapper --gradle-version 8.11.1 --project-dir myapp
 
       - name: Build APK
         if: ${{ github.event.client_payload.buildType != 'aab' }}
