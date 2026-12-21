@@ -3074,6 +3074,27 @@ jobs:
           print("Source project HTML remains unchanged.")
           PYDIAG
 
+      - name: Repair known Android download URL regex in APK copy
+        run: |
+          python3 - <<'PYFIX'
+          from pathlib import Path
+          root = Path('myapp/app/src/main/assets')
+          # A JavaScript template literal in older Studio versions can strip
+          # the slash escapes when generating the AndroidDownloads helper.
+          broken = r'/^https?:///i.test(target)'
+          fixed = r'/^https?:\/\//i.test(target)'
+          count = 0
+          for path in root.rglob('*.html'):
+              html = path.read_text(encoding='utf-8')
+              if 'AndroidDownloads' not in html or broken not in html:
+                  continue
+              n = html.count(broken)
+              html = html.replace(broken, fixed)
+              path.write_text(html, encoding='utf-8')
+              count += n
+              print('Repaired Android download URL regex:', path.relative_to(root), n)
+          print('Known Android download regex repairs:', count)
+          PYFIX
       - name: Validate final inline JavaScript syntax
         run: |
           set -euo pipefail
