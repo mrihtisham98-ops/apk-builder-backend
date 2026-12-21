@@ -1869,6 +1869,111 @@ jobs:
           rm myapp/app/src/main/assets/was-galaxy-source.js
           echo 'Galaxy game and pinned Three.js are packaged as local scripts.'
 
+
+      # Bundle standard HTML module scripts and their static dependency graphs.
+      # Unsupported maps or unresolved imports fail explicitly, rather than
+      # producing an APK which silently needs a network connection.
+      - name: Bundle general offline JavaScript modules
+        run: |
+          set -euo pipefail
+          export ASSET_ROOT="$GITHUB_WORKSPACE/myapp/app/src/main/assets"
+          export WAS_MODULE_WORK="$(mktemp -d)"
+          trap 'rm -rf "$WAS_MODULE_WORK"' EXIT
+          python3 - <<'PYMOD'
+          from pathlib import Path
+          import os, re, json
+          root=Path(os.environ['ASSET_ROOT'])
+          work=Path(os.environ['WAS_MODULE_WORK'])
+          p=root/'index.html'
+          html=p.read_text(encoding='utf-8')
+          tag=re.compile(r'<script\b(?P<attrs>[^>]*)>(?P<body>.*?)</script\s*>',re.I|re.S)
+          def attr(attrs,name):
+              m=re.search(r'(?<![\w-])'+name+r'\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s>]+))',attrs,re.I)
+              return next((x for x in m.groups() if x is not None),'') if m else ''
+          scripts=list(tag.finditer(html))
+          maps=[m for m in scripts if attr(m['attrs'],'type').lower()=='importmap']
+          modules=[m for m in scripts if attr(m['attrs'],'type').lower()=='module']
+          if not modules:
+              print('No module scripts to bundle; classic scripts left unchanged.')
+              raise SystemExit(0)
+          if len(maps)>1: raise SystemExit('ERROR: Multiple import maps are not supported offline.')
+          mapping={}
+          if maps:
+              obj=json.loads(maps[0]['body'])
+              if obj.get('scopes'): raise SystemExit('ERROR: Scoped import maps require manual bundling.')
+              mapping=obj.get('imports',{})
+              if not isinstance(mapping,dict) or any(not isinstance(v,str) or not v.startswith(('https://','http://')) for v in mapping.values()):
+                  raise SystemExit('ERROR: Only absolute HTTP(S) import map targets supported.')
+          jobs=[]; replacements=[]
+          for i,m in enumerate(modules):
+              src=attr(m['attrs'],'src')
+              if src and not src.startswith(('http://','https://','./','../','/')): src='./'+src
+              out='was-offline-module-'+str(i)+'.js'
+              jobs.append(dict(src=src,code=m['body'],out=out))
+              replacements.append((m.start(),m.end(),'<script type="module" src="'+out+'"></script>'))
+          # Import maps can also serve classic dynamic imports; retain them
+          # unless all remaining classic scripts are free of import().
+          if maps and not any(re.search(r'\bimport\s*\(',m['body']) for m in scripts if m not in modules and m not in maps):
+              replacements.append((maps[0].start(),maps[0].end(),''))
+          (work/'jobs.json').write_text(json.dumps(jobs),encoding='utf-8')
+          (work/'maps.json').write_text(json.dumps(mapping),encoding='utf-8')
+          for start,end,repl in sorted(replacements,reverse=True): html=html[:start]+repl+html[end:]
+          (work/'index.new').write_text(html,encoding='utf-8')
+          print('Prepared',len(jobs),'module scripts')
+          PYMOD
+          if [ ! -f "$WAS_MODULE_WORK/jobs.json" ]; then exit 0; fi
+          cd "$WAS_MODULE_WORK"
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund --save-exact esbuild@0.25.0
+          cat > bundle.cjs <<'WASJS'
+          const fs = require('fs'), path = require('path');
+          const {pathToFileURL,fileURLToPath} = require('url');
+          const esbuild = require('esbuild');
+          const root=process.env.ASSET_ROOT;
+          const jobs=JSON.parse(fs.readFileSync(process.env.JOBS,'utf8'));
+          const maps=JSON.parse(fs.readFileSync(process.env.MAPS,'utf8'));
+          const remote = s => /^https?:\/\//i.test(s);
+          function resolveMap(s, base) {
+            let keys=Object.keys(maps).filter(k=>s===k || (k.endsWith('/') && s.startsWith(k))).sort((a,b)=>b.length-a.length);
+            if(keys.length) {let k=keys[0]; return new URL(maps[k]+s.slice(k.length),base).href;}
+            return s;
+          }
+          (async()=>{
+          for(const job of jobs){
+           const plugin={name:'offline-modules',setup(build){
+            build.onResolve({filter:/.*/}, args=>{
+             if(args.kind==='entry-point') return {path:'entry',namespace:'wasentry'};
+             let base=args.namespace==='wasremote'?args.importer: pathToFileURL(args.namespace==='wasentry'?path.join(root,'index.html'):args.importer || path.join(root,'index.html')).href;
+             let spec=resolveMap(args.path,base);
+             if(remote(spec)) return {path:spec,namespace:'wasremote'};
+             if(spec.startsWith('file:')) return {path:fileURLToPath(spec)};
+             if(args.namespace==='wasremote' && (spec.startsWith('.') || spec.startsWith('/'))) return {path:new URL(spec,base).href,namespace:'wasremote'};
+             if(spec.startsWith('/')) return {path:path.join(root,spec)};
+             if(spec.startsWith('.')) return {path:path.resolve(args.resolveDir || root,spec)};
+             return {errors:[{text:'Unmapped module import: '+spec}]};
+            });
+            build.onLoad({filter:/.*/,namespace:'wasentry'},()=>{
+             if(job.src) return {contents:'import '+JSON.stringify(job.src)+';',loader:'js',resolveDir:root};
+             return {contents:job.code,loader:'js',resolveDir:root};
+            });
+            build.onLoad({filter:/.*/,namespace:'wasremote'},async args=>{
+             const res=await fetch(args.path,{signal:AbortSignal.timeout(45000)});
+             if(!res.ok) throw Error('Download failed '+res.status+' '+args.path);
+             const data=await res.text();
+             if(data.length>25000000) throw Error('Module too large: '+args.path);
+             const type=res.headers.get('content-type')||'';
+             return {contents:data,loader:/json/i.test(type)||/\.json(?:\?|$)/i.test(args.path)?'json':'js'};
+            });
+           }};
+           await esbuild.build({entryPoints:['wasentry'],outfile:path.join(root,job.out),bundle:true,format:'esm',platform:'browser',target:'chrome80',plugins:[plugin],logLevel:'warning'});
+          }
+          })().catch(e=>{console.error(e);process.exit(1)});
+          WASJS
+          export JOBS="$WAS_MODULE_WORK/jobs.json" MAPS="$WAS_MODULE_WORK/maps.json"
+          node bundle.cjs
+          cp "$WAS_MODULE_WORK/index.new" "$ASSET_ROOT/index.html"
+          echo "General module bundle complete."
+
       - name: Offline Dependency Bundling
         env:
           PYTHONUNBUFFERED: "1"
@@ -3001,7 +3106,15 @@ jobs:
                       f.write(source); f.flush()
                       label=str(html.relative_to(root))+' inline script '+str(i)
                       r=subprocess.run(['node','-e',checker,f.name,label])
-                      if r.returncode: raise SystemExit('Invalid JavaScript in '+label)
+                      if r.returncode:
+                           print('ERROR: Source or generated script is invalid; no automatic rewrite applied.')
+                           lines=source.splitlines()
+                           for n,line in enumerate(lines,1):
+                               if 'requestNotificationPermission' in line:
+                                   print('Notification code context for '+label)
+                                   for j in range(max(1,n-5),min(len(lines),n+4)+1):
+                                       print(str(j)+': '+lines[j-1][:400])
+                           raise SystemExit('Invalid JavaScript in '+label)
           print('Classic inline script syntax checks passed (not a runtime test).')
           PY3
       - name: Create Gradle Project
