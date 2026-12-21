@@ -1595,6 +1595,45 @@ jobs:
           print("Custom icon enabled:", icon_enabled)
           PY
 
+      # Galaxy Fury: bundle its exact Three.js dependencies at build time.
+      - name: Bundle Galaxy Fury Three.js for offline WebView
+        shell: bash
+        run: |
+          set -euo pipefail
+          ASSETS="myapp/app/src/main/assets"
+          if ! grep -q 'cdn.jsdelivr.net/npm/three@0.174.0' "$ASSETS/index.html"; then
+            echo "No Galaxy Fury Three.js import map; skipping."
+            exit 0
+          fi
+          WORK="$(mktemp -d)"
+          npm install --prefix "$WORK" --no-audit --no-fund three@0.174.0 esbuild@0.25.0
+          cat > "$WORK/entry.js" <<'EOF'
+          import * as THREE from 'three';
+          import * as env from 'three/addons/environments/RoomEnvironment.js';
+          import * as utils from 'three/addons/utils/BufferGeometryUtils.js';
+          window.GalaxyThree = { THREE, env, utils };
+          EOF
+          "$WORK/node_modules/.bin/esbuild" "$WORK/entry.js" --bundle --format=iife --platform=browser --target=es2020 --outfile="$WORK/bundle.js"
+          python - "$ASSETS/index.html" "$WORK/bundle.js" <<'PY'
+          import sys, re
+          from pathlib import Path
+          p = Path(sys.argv[1])
+          html = p.read_text(encoding='utf-8')
+          bundle = Path(sys.argv[2]).read_text(encoding='utf-8')
+          pattern = r"const \[THREE,env,utils\]\s*=\s*await Promise\.all\(\[import\('three'\),import\('three/addons/environments/RoomEnvironment\.js'\),import\('three/addons/utils/BufferGeometryUtils\.js'\)\]\);"
+          html, n = re.subn(pattern, 'const { THREE, env, utils } = window.GalaxyThree;', html)
+          if n != 1:
+              raise SystemExit('ERROR: Galaxy Fury loader not recognized; cannot guarantee offline build.')
+          html, n = re.subn(r'<script\s+type=["\']importmap["\'][^>]*>.*?</script>', '', html, count=1, flags=re.I|re.S)
+          if n != 1:
+              raise SystemExit('ERROR: Galaxy Fury import map missing.')
+          # Inline before game boot; do not let HTML parse a closing script tag in the bundle.
+          bundle = re.sub(r'</script', r'<\\/script', bundle, flags=re.I)
+          html = html.replace('</head>', '<script id="galaxy-three-offline">' + bundle + '</script>\n</head>', 1)
+          p.write_text(html, encoding='utf-8')
+          print('Galaxy Fury: Three.js bundled locally; CDN import map removed.')
+          PY
+
       # ============================================================
       # COMPILE TAILWIND LOCALLY
       # The Tailwind Play CDN is a browser-side runtime compiler.
