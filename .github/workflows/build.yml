@@ -1595,14 +1595,14 @@ jobs:
           print("Custom icon enabled:", icon_enabled)
           PY
 
-      # Galaxy Fury: bundle its exact Three.js dependencies at build time.
+      # Galaxy Fury: detect the game loader even if the editor rewrote its import map.
       - name: Bundle Galaxy Fury Three.js for offline WebView
         shell: bash
         run: |
           set -euo pipefail
           ASSETS="myapp/app/src/main/assets"
-          if ! grep -q 'cdn.jsdelivr.net/npm/three@0.174.0' "$ASSETS/index.html"; then
-            echo "No Galaxy Fury Three.js import map; skipping."
+          if ! grep -q "const modules=" "$ASSETS/index.html"; then
+            echo "Static Galaxy Fury loader not found; skipping game-specific step."
             exit 0
           fi
           WORK="$(mktemp -d)"
@@ -1614,25 +1614,34 @@ jobs:
           window.GalaxyThree = { THREE, env, utils };
           EOF
           "$WORK/node_modules/.bin/esbuild" "$WORK/entry.js" --bundle --format=iife --platform=browser --target=es2020 --outfile="$WORK/bundle.js"
-          python - "$ASSETS/index.html" "$WORK/bundle.js" <<'PY'
-          import sys, re
+          python - "$ASSETS" "$WORK/bundle.js" <<'PY'
+          import sys, re, shutil
           from pathlib import Path
-          p = Path(sys.argv[1])
+          assets = Path(sys.argv[1])
+          p = assets / 'index.html'
           html = p.read_text(encoding='utf-8')
-          bundle = Path(sys.argv[2]).read_text(encoding='utf-8')
-          pattern = r"const \[THREE,env,utils\]\s*=\s*await Promise\.all\(\[import\('three'\),import\('three/addons/environments/RoomEnvironment\.js'\),import\('three/addons/utils/BufferGeometryUtils\.js'\)\]\);"
-          html, n = re.subn(pattern, 'const { THREE, env, utils } = window.GalaxyThree;', html)
-          if n != 1:
-              raise SystemExit('ERROR: Galaxy Fury loader not recognized; cannot guarantee offline build.')
-          html, n = re.subn(r'<script\s+type=["\']importmap["\'][^>]*>.*?</script>', '', html, count=1, flags=re.I|re.S)
+          loader = "const [THREE,env,utils]=await Promise.all([import('three'),import('three/addons/environments/RoomEnvironment.js'),import('three/addons/utils/BufferGeometryUtils.js')]);"
+          if html.count(loader) != 1:
+              raise SystemExit('ERROR: Galaxy Fury static loader not recognized.')
+          html = html.replace(loader, 'const { THREE, env, utils } = window.GalaxyThree;', 1)
+          html, n = re.subn(r'<script\b[^>]*\btype=["\']importmap["\'][^>]*>.*?</script\s*>', '', html, count=1, flags=re.I|re.S)
           if n != 1:
               raise SystemExit('ERROR: Galaxy Fury import map missing.')
-          # Inline before game boot; do not let HTML parse a closing script tag in the bundle.
-          bundle = re.sub(r'</script', r'<\\/script', bundle, flags=re.I)
-          html = html.replace('</head>', '<script id="galaxy-three-offline">' + bundle + '</script>\n</head>', 1)
+          # Move the entire game script out of HTML before generic HTML rewriting.
+          pattern = re.compile(r'<script>\s*(\(async function\(\)\{(?:(?!</script\s*>).)*?const modules=(?:(?!</script\s*>).)*?)</script\s*>', re.I|re.S)
+          matches = list(pattern.finditer(html))
+          if len(matches) != 1:
+              raise SystemExit('ERROR: Expected exactly one Galaxy Fury game script.')
+          m = matches[0]
+          game = m.group(1)
+          (assets / 'galaxy-game-local.js').write_text(game, encoding='utf-8')
+          html = html[:m.start()] + '<script src="./galaxy-three-offline.js"></script><script src="./galaxy-game-local.js"></script>' + html[m.end():]
+          shutil.copyfile(sys.argv[2], assets / 'galaxy-three-offline.js')
           p.write_text(html, encoding='utf-8')
-          print('Galaxy Fury: Three.js bundled locally; CDN import map removed.')
+          print('Galaxy Fury: local game and Three.js installed.')
           PY
+          node --check "$ASSETS/galaxy-game-local.js"
+          node --check "$ASSETS/galaxy-three-offline.js"
 
       # ============================================================
       # COMPILE TAILWIND LOCALLY
