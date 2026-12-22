@@ -3,7 +3,27 @@ const cors = require('cors');
 const axios = require('axios');
 const crypto = require('crypto');
 const zlib = require('zlib');
-const { applyAdMobIntegration } = require('../lib/admob-injector');
+// AdMob is integrated by the build workflow, not by rewriting user HTML here.
+function normalizeAdMob(input) {
+    const c = input && typeof input === 'object' ? input : {};
+    const out = { enabled: c.enabled === true, testMode: c.testMode !== false };
+    const test = {
+        appId: 'ca-app-pub-3940256099942544~3347511713',
+        bannerId: 'ca-app-pub-3940256099942544/6300978111',
+        interstitialId: 'ca-app-pub-3940256099942544/1033173712',
+        rewardedId: 'ca-app-pub-3940256099942544/5224354917',
+        nativeId: 'ca-app-pub-3940256099942544/2247696110',
+        appOpenId: 'ca-app-pub-3940256099942544/9257395921'
+    };
+    for (const key of Object.keys(test)) out[key] = out.testMode ? test[key] : String(c[key] || '').trim();
+    if (out.enabled) {
+        if (!/^ca-app-pub-\d{16}~\d{10}$/.test(out.appId)) throw new Error('Invalid AdMob App ID.');
+        for (const key of ['bannerId','interstitialId','rewardedId','nativeId','appOpenId']) {
+            if (out[key] && !/^ca-app-pub-\d{16}\/\d{10}$/.test(out[key])) throw new Error('Invalid AdMob ' + key + '.');
+        }
+    }
+    return out;
+}
 // [NEW] R2 Integration ke liye AWS SDK imports
 const { S3Client, PutObjectCommand, GetObjectCommand, DeleteObjectCommand } = require('@aws-sdk/client-s3');
 const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
@@ -245,7 +265,7 @@ app.post('/api/r2-upload-complete', async (req, res) => {
             packageName: packageName || 'com.example.app',
             versionCode: parsedVersionCode,
             versionName: String(versionName || '1.0.0').slice(0, 32),
-            adMob: adMob || { enabled: false },
+            adMob: normalizeAdMob(adMob),
             r2ZipKey: fileKey,
             iconPath: null
         };
@@ -390,7 +410,9 @@ app.post('/api/cloud-build-apk', async (req, res) => {
         if (!Number.isInteger(versionCode) || versionCode < 1 || versionCode > 2100000000) {
             return res.status(400).json({ success: false, error: 'Invalid versionCode.' });
         }
-        const adMob = req.body.adMob || { enabled: false };
+        let adMob;
+        try { adMob = normalizeAdMob(req.body.adMob); }
+        catch (error) { return res.status(400).json({ success: false, error: error.message }); }
 
         if (!appName || !packageName || !files) {
             return res.status(400).json({
@@ -417,21 +439,8 @@ app.post('/api/cloud-build-apk', async (req, res) => {
             });
         }
 
-        // AdMob Integration
-        const admobFiles = {};
-
-        for (const file of projectFiles) {
-            admobFiles[file.path] = file.content;
-        }
-
-        const adMobResult = applyAdMobIntegration(admobFiles, adMob);
-
-        console.log('[AdMob]', adMobResult.reason);
-
-        projectFiles = Object.entries(admobFiles).map(([path, content]) => ({
-            path,
-            content
-        }));
+        // Preserve project files verbatim. The workflow installs the native SDK
+        // and injects the runtime bridge into build assets when enabled.
 
         buildId = crypto.randomUUID();
         branch = `build-${buildId}`;
