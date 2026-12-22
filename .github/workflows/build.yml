@@ -3392,7 +3392,7 @@ jobs:
           config_path = Path("myapp/app/src/main/assets/admob.config.json")
           config = json.loads(config_path.read_text(encoding="utf-8"))
 
-          app_id = config.get("appId", "").strip()
+          app_id = ("ca-app-pub-3940256099942544~3347511713" if config.get("testMode", True) else config.get("appId", "")).strip()
 
           if not app_id:
               raise SystemExit("ERROR: AdMob App ID is missing.")
@@ -3535,6 +3535,7 @@ jobs:
                   try {
                       JSONObject cfg = new JSONObject(json);
 
+                      if (!cfg.optBoolean("enabled", false)) return;
                       bannerId = cfg.optString("bannerId", "");
                       interstitialId = cfg.optString("interstitialId", "");
                       rewardedId = cfg.optString("rewardedId", "");
@@ -3866,6 +3867,45 @@ jobs:
 
           bridge_file = java_dir / "AdMobBridge.java"
           bridge_file.write_text(bridge_code, encoding="utf-8")
+
+          # Supply the native bridge to arbitrary HTML games, not the editor preview.
+          # Test IDs are resolved here too, including for old saved editor projects.
+          ids = {
+              "appId": "ca-app-pub-3940256099942544~3347511713",
+              "bannerId": "ca-app-pub-3940256099942544/6300978111",
+              "interstitialId": "ca-app-pub-3940256099942544/1033173712",
+              "rewardedId": "ca-app-pub-3940256099942544/5224354917",
+              "nativeId": "ca-app-pub-3940256099942544/2247696110",
+              "appOpenId": "ca-app-pub-3940256099942544/9257395921",
+          }
+          if config.get("testMode", True):
+              config.update(ids)
+          # Never inject into the user's source files in the editor; APK assets only.
+          payload = json.dumps(config, ensure_ascii=True).replace("<", "\\u003c")
+          helper = r"""<script id="was-admob-runtime">
+          (function(){
+            var cfg = CONFIG_PAYLOAD, bridge = window.AndroidAds;
+            window.__ADMOB_CONFIG__ = cfg;
+            if (!bridge || !cfg.enabled) return;
+            try { bridge.configure(JSON.stringify(cfg)); } catch(e) { console.error('AdMob init:', e); }
+            window.isAdMobReady = function(){ try { return bridge.isReady(); } catch(e) { return false; } };
+            ['showBanner','hideBanner','showInterstitial','showRewarded','showNative','showAppOpen'].forEach(function(name){
+              if (typeof window[name] !== 'function') window[name] = function(){
+                try { if (!bridge.isReady()) return false; bridge[name](); return true; }
+                catch(e) { console.warn('AdMob '+name, e); return false; }
+              };
+            });
+            window.onAdRewardEarned = window.onAdRewardEarned || function(){};
+          })();
+          </script>""".replace("CONFIG_PAYLOAD", payload)
+          index_path = Path("myapp/app/src/main/assets/index.html")
+          html = index_path.read_text(encoding="utf-8")
+          if 'id="was-admob-runtime"' not in html:
+              head = re.search(r"<head(?:\s[^>]*)?>", html, re.I)
+              pos = head.end() if head else 0
+              html = html[:pos] + helper + html[pos:]
+              index_path.write_text(html, encoding="utf-8")
+          print("AdMob runtime helper injected into APK assets.")
 
           print("AdMob Java bridge created.")
           print("AdMob App ID configured.")
