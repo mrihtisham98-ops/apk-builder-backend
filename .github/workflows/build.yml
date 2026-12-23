@@ -3445,8 +3445,7 @@ jobs:
           source = main_activity.read_text(encoding="utf-8")
 
           bridge_line = (
-              'webView.addJavascriptInterface('
-              'new AdMobBridge(this, webView), "AndroidAds");'
+              'wasAds = new AdMobBridge(this, webView);\n                  webView.addJavascriptInterface(wasAds, "AndroidAds");'
           )
 
           if "new AdMobBridge(this, webView)" not in source:
@@ -3469,6 +3468,25 @@ jobs:
                       "inject AdMobBridge."
                   )
 
+          # V109: Activity foreground lifecycle, including screen unlock.
+          lifecycle = """
+              private AdMobBridge wasAds;
+              @Override protected void onStart() {
+                  super.onStart();
+                  if (wasAds != null) wasAds.onHostStart();
+              }
+              @Override protected void onStop() {
+                  if (wasAds != null) wasAds.onHostStop();
+                  super.onStop();
+              }
+              @Override protected void onDestroy() {
+                  if (wasAds != null) wasAds.onHostDestroy();
+                  super.onDestroy();
+              }
+          """
+          close = source.rfind("}")
+          if close < 0: raise SystemExit("MainActivity closing brace missing")
+          source = source[:close] + lifecycle + "\n" + source[close:]
           main_activity.write_text(source, encoding="utf-8")
 
           bridge_code = r'''
@@ -3524,6 +3542,46 @@ jobs:
 
               private boolean initialized = false;
               private boolean appOpenShown = false;
+              private boolean hostStarted = false;
+              private boolean returningFromAd = false;
+              private boolean openPending = false;
+              private boolean fullscreenShowing = false;
+              private boolean openLoading = false;
+              private boolean destroyed = false;
+              private long openLoadedAt = 0;
+
+              public void onHostStart() {
+                  hostStarted = true;
+                  if (returningFromAd) {
+                      returningFromAd = false;
+                      return;
+                  }
+                  if (!fullscreenShowing) {
+                      openPending = true;
+                      maybeShowAppOpen();
+                  }
+              }
+              public void onHostStop() {
+                  hostStarted = false;
+                  if (fullscreenShowing) returningFromAd = true;
+                  openPending = false;
+              }
+              public void onHostDestroy() {
+                  destroyed = true;
+                  openPending = false;
+                  appOpenAd = null;
+              }
+              private void maybeShowAppOpen() {
+                  if (destroyed || !hostStarted || !openPending || fullscreenShowing || !initialized || appOpenId.isEmpty()) return;
+                  if (activity.isFinishing() || activity.isDestroyed()) return;
+                  if (appOpenAd != null && android.os.SystemClock.elapsedRealtime() - openLoadedAt < 4L * 60L * 60L * 1000L) {
+                      openPending = false;
+                      showAppOpenInternal();
+                  } else {
+                      appOpenAd = null;
+                      loadAppOpen();
+                  }
+              }
 
               public AdMobBridge(Activity activity, WebView webView) {
                   this.activity = activity;
@@ -3572,25 +3630,42 @@ jobs:
 
               @JavascriptInterface
               public void showBanner() {
+                  showBannerAt("bottom");
+              }
+
+              @JavascriptInterface
+              public void showBannerAt(String position) {
+                  final String p = position == null ? "bottom" : position.trim().toLowerCase(java.util.Locale.US);
                   activity.runOnUiThread(() -> {
                       if (bannerId.isEmpty()) return;
-
+                      int gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+                      switch (p) {
+                          case "top": gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL; break;
+                          case "left": gravity = Gravity.CENTER_VERTICAL | Gravity.LEFT; break;
+                          case "right": gravity = Gravity.CENTER_VERTICAL | Gravity.RIGHT; break;
+                          case "top-left": gravity = Gravity.TOP | Gravity.LEFT; break;
+                          case "top-right": gravity = Gravity.TOP | Gravity.RIGHT; break;
+                          case "bottom-left": gravity = Gravity.BOTTOM | Gravity.LEFT; break;
+                          case "bottom-right": gravity = Gravity.BOTTOM | Gravity.RIGHT; break;
+                          case "bottom": break;
+                          default: break;
+                      }
                       if (bannerView != null) {
+                          ViewGroup.LayoutParams existing = bannerView.getLayoutParams();
+                          if (existing instanceof FrameLayout.LayoutParams) {
+                              FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) existing;
+                              lp.gravity = gravity;
+                              bannerView.setLayoutParams(lp);
+                          }
                           bannerView.setVisibility(View.VISIBLE);
                           return;
                       }
-
                       bannerView = new AdView(activity);
                       bannerView.setAdUnitId(bannerId);
                       bannerView.setAdSize(AdSize.BANNER);
-
-                      FrameLayout.LayoutParams params =
-                          new FrameLayout.LayoutParams(
-                              ViewGroup.LayoutParams.MATCH_PARENT,
-                              ViewGroup.LayoutParams.WRAP_CONTENT,
-                              Gravity.BOTTOM
-                          );
-
+                      FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.WRAP_CONTENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT, gravity);
                       activity.addContentView(bannerView, params);
                       bannerView.loadAd(new AdRequest.Builder().build());
                   });
@@ -3634,10 +3709,13 @@ jobs:
                           return;
                       }
 
+                      if (fullscreenShowing) return;
+                      fullscreenShowing = true;
                       interstitialAd.setFullScreenContentCallback(
                           new FullScreenContentCallback() {
                               @Override
                               public void onAdDismissedFullScreenContent() {
+                                  fullscreenShowing = false;
                                   interstitialAd = null;
                                   loadInterstitial();
                               }
@@ -3645,6 +3723,7 @@ jobs:
                               @Override
                               public void onAdFailedToShowFullScreenContent(
                                       com.google.android.gms.ads.AdError error) {
+                                  fullscreenShowing = false;
                                   interstitialAd = null;
                                   loadInterstitial();
                               }
@@ -3684,10 +3763,19 @@ jobs:
                           return;
                       }
 
+                      if (fullscreenShowing) return;
+                      fullscreenShowing = true;
                       rewardedAd.setFullScreenContentCallback(
                           new FullScreenContentCallback() {
                               @Override
                               public void onAdDismissedFullScreenContent() {
+                                  fullscreenShowing = false;
+                                  rewardedAd = null;
+                                  loadRewarded();
+                              }
+                              @Override
+                              public void onAdFailedToShowFullScreenContent(com.google.android.gms.ads.AdError error) {
+                                  fullscreenShowing = false;
                                   rewardedAd = null;
                                   loadRewarded();
                               }
@@ -3805,7 +3893,8 @@ jobs:
               }
 
               private void loadAppOpen() {
-                  if (appOpenId.isEmpty()) return;
+                  if (appOpenId.isEmpty() || openLoading || destroyed) return;
+                  openLoading = true;
 
                   AppOpenAd.load(
                       activity,
@@ -3814,16 +3903,17 @@ jobs:
                       new AppOpenAdLoadCallback() {
                           @Override
                           public void onAdLoaded(AppOpenAd ad) {
+                              openLoading = false;
+                              if (destroyed) return;
                               appOpenAd = ad;
-
-                              if (!appOpenShown) {
-                                  appOpenShown = true;
-                                  showAppOpenInternal();
-                              }
+                              openLoadedAt = android.os.SystemClock.elapsedRealtime();
+                              maybeShowAppOpen();
                           }
 
                           @Override
                           public void onAdFailedToLoad(LoadAdError error) {
+                              openLoading = false;
+                              openPending = false;
                               appOpenAd = null;
                           }
                       }
@@ -3831,15 +3921,19 @@ jobs:
               }
 
               private void showAppOpenInternal() {
+                  if (destroyed || fullscreenShowing || !hostStarted || activity.isFinishing() || activity.isDestroyed()) return;
                   if (appOpenAd == null) {
                       loadAppOpen();
                       return;
                   }
 
+                  fullscreenShowing = true;
+                  openPending = false;
                   appOpenAd.setFullScreenContentCallback(
                       new FullScreenContentCallback() {
                           @Override
                           public void onAdDismissedFullScreenContent() {
+                              fullscreenShowing = false;
                               appOpenAd = null;
                               loadAppOpen();
                           }
@@ -3847,6 +3941,7 @@ jobs:
                           @Override
                           public void onAdFailedToShowFullScreenContent(
                                   com.google.android.gms.ads.AdError error) {
+                              fullscreenShowing = false;
                               appOpenAd = null;
                               loadAppOpen();
                           }
@@ -3891,18 +3986,26 @@ jobs:
             window.isAdMobReady = function(){ try { return bridge.isReady(); } catch(e) { return false; } };
             ['showBanner','hideBanner','showInterstitial','showRewarded','showNative','showAppOpen'].forEach(function(name){
               if (typeof window[name] !== 'function') window[name] = function(){
-                try { if (!bridge.isReady()) return false; bridge[name](); return true; }
+                try {
+                  if (!bridge.isReady()) return false;
+                  if (name === 'showBanner') window.__wasBannerManual = true;
+                  if (name === 'hideBanner') window.__wasBannerManual = true;
+                  if (name === 'showBanner' && typeof bridge.showBannerAt === 'function') bridge.showBannerAt(arguments[0] || 'bottom');
+                  else bridge[name]();
+                  return true;
+                }
                 catch(e) { console.warn('AdMob '+name, e); return false; }
               };
             });
             window.onAdRewardEarned = window.onAdRewardEarned || function(){};
             // Request the configured banner once the native SDK is ready.
-            // Native showBanner uses a bottom overlay; no fullscreen ads auto-show.
+            // Banner auto-loads at bottom; showBanner(position) can move it. Fullscreen ads are manual.
             if (cfg.bannerId && !window.__wasBannerAutoScheduled) {
               window.__wasBannerAutoScheduled = true;
               var tries = 0;
               function autoBanner() {
                 try {
+                  if (window.__wasBannerManual) return;
                   if (bridge.isReady()) {
                     bridge.showBanner();
                     return;
