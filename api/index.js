@@ -9,7 +9,7 @@ function normalizeAdMob(input) {
     const out = { enabled: c.enabled === true, testMode: c.testMode !== false };
     const test = {
         appId: 'ca-app-pub-3940256099942544~3347511713',
-        bannerId: 'ca-app-pub-3940256099942544/6300978111',
+        bannerId: '',
         interstitialId: 'ca-app-pub-3940256099942544/1033173712',
         rewardedId: 'ca-app-pub-3940256099942544/5224354917',
         nativeId: 'ca-app-pub-3940256099942544/2247696110',
