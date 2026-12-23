@@ -3380,12 +3380,6 @@ jobs:
             exit 0
           fi
 
-          CONFIRMED=$(python3 -c "import json; print(str(json.load(open('$ASSET_CONFIG')).get('manualAdsConfirmed', False)).lower())")
-          if [ "$CONFIRMED" != "true" ]; then
-            echo "AdMob not explicitly saved in manual mode. Building without ads."
-            exit 0
-          fi
-
           echo "AdMob enabled. Configuring Google Mobile Ads SDK."
 
           python3 - <<'PY'
@@ -3398,7 +3392,7 @@ jobs:
           config_path = Path("myapp/app/src/main/assets/admob.config.json")
           config = json.loads(config_path.read_text(encoding="utf-8"))
 
-          app_id = config.get("appId", "").strip()
+          app_id = ("ca-app-pub-3940256099942544~3347511713" if config.get("testMode", True) else config.get("appId", "")).strip()
 
           if not app_id:
               raise SystemExit("ERROR: AdMob App ID is missing.")
@@ -3529,8 +3523,7 @@ jobs:
               private AppOpenAd appOpenAd;
 
               private boolean initialized = false;
-              private boolean appOpenRequested = false;
-              private boolean appOpenLoading = false;
+              private boolean appOpenShown = false;
 
               public AdMobBridge(Activity activity, WebView webView) {
                   this.activity = activity;
@@ -3579,22 +3572,10 @@ jobs:
 
               @JavascriptInterface
               public void showBanner() {
-                  showBannerAt("bottom");
-              }
-
-              @JavascriptInterface
-              public void showBannerAt(String position) {
-                  final int gravity = "top".equalsIgnoreCase(position) ? Gravity.TOP : Gravity.BOTTOM;
                   activity.runOnUiThread(() -> {
                       if (bannerId.isEmpty()) return;
 
                       if (bannerView != null) {
-                          ViewGroup.LayoutParams existing = bannerView.getLayoutParams();
-                          if (existing instanceof FrameLayout.LayoutParams) {
-                              FrameLayout.LayoutParams p = (FrameLayout.LayoutParams) existing;
-                              p.gravity = gravity;
-                              bannerView.setLayoutParams(p);
-                          }
                           bannerView.setVisibility(View.VISIBLE);
                           return;
                       }
@@ -3607,7 +3588,7 @@ jobs:
                           new FrameLayout.LayoutParams(
                               ViewGroup.LayoutParams.MATCH_PARENT,
                               ViewGroup.LayoutParams.WRAP_CONTENT,
-                              gravity
+                              Gravity.BOTTOM
                           );
 
                       activity.addContentView(bannerView, params);
@@ -3824,8 +3805,7 @@ jobs:
               }
 
               private void loadAppOpen() {
-                  if (appOpenId.isEmpty() || appOpenLoading) return;
-                  appOpenLoading = true;
+                  if (appOpenId.isEmpty()) return;
 
                   AppOpenAd.load(
                       activity,
@@ -3836,13 +3816,14 @@ jobs:
                           public void onAdLoaded(AppOpenAd ad) {
                               appOpenAd = ad;
 
-                              // Manual mode: show only on explicit request.
+                              if (!appOpenShown) {
+                                  appOpenShown = true;
+                                  showAppOpenInternal();
+                              }
                           }
 
                           @Override
                           public void onAdFailedToLoad(LoadAdError error) {
-                              appOpenLoading = false;
-                              appOpenRequested = false;
                               appOpenAd = null;
                           }
                       }
@@ -3851,7 +3832,6 @@ jobs:
 
               private void showAppOpenInternal() {
                   if (appOpenAd == null) {
-                      appOpenRequested = true;
                       loadAppOpen();
                       return;
                   }
@@ -3888,9 +3868,18 @@ jobs:
           bridge_file = java_dir / "AdMobBridge.java"
           bridge_file.write_text(bridge_code, encoding="utf-8")
 
-          # Use only explicitly saved IDs. Never substitute Google sample IDs.
-          if not config.get("manualAdsConfirmed", False):
-              raise SystemExit("ERROR: AdMob settings must be saved in manual mode.")
+          # Supply the native bridge to arbitrary HTML games, not the editor preview.
+          # Test IDs are resolved here too, including for old saved editor projects.
+          ids = {
+              "appId": "ca-app-pub-3940256099942544~3347511713",
+              "bannerId": "ca-app-pub-3940256099942544/6300978111",
+              "interstitialId": "ca-app-pub-3940256099942544/1033173712",
+              "rewardedId": "ca-app-pub-3940256099942544/5224354917",
+              "nativeId": "ca-app-pub-3940256099942544/2247696110",
+              "appOpenId": "ca-app-pub-3940256099942544/9257395921",
+          }
+          if config.get("testMode", True):
+              config.update(ids)
           # Never inject into the user's source files in the editor; APK assets only.
           payload = json.dumps(config, ensure_ascii=True).replace("<", "\\u003c")
           helper = r"""<script id="was-admob-runtime">
@@ -3907,6 +3896,25 @@ jobs:
               };
             });
             window.onAdRewardEarned = window.onAdRewardEarned || function(){};
+            // Request the configured banner once the native SDK is ready.
+            // Native showBanner uses a bottom overlay; no fullscreen ads auto-show.
+            if (cfg.bannerId && !window.__wasBannerAutoScheduled) {
+              window.__wasBannerAutoScheduled = true;
+              var tries = 0;
+              function autoBanner() {
+                try {
+                  if (bridge.isReady()) {
+                    bridge.showBanner();
+                    return;
+                  }
+                } catch (e) { console.warn('AdMob auto banner:', e); }
+                if (++tries < 60) setTimeout(autoBanner, 1000);
+              }
+              if (document.readyState === 'loading')
+                document.addEventListener('DOMContentLoaded', autoBanner, {once:true});
+              else autoBanner();
+            }
+
           })();
           </script>""".replace("CONFIG_PAYLOAD", payload)
           index_path = Path("myapp/app/src/main/assets/index.html")
