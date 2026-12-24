@@ -1,6 +1,6 @@
-name: Build APK / AAB
+name: Build Real APK
 
-run-name: ${{ github.event.client_payload.buildType == 'aab' && 'Build AAB' || 'Build APK' }} ${{ github.event.client_payload.buildId }}
+run-name: Build ${{ github.event.client_payload.buildType == 'aab' && 'AAB' || 'APK' }} ${{ github.event.client_payload.buildId }}
 
 on:
   repository_dispatch:
@@ -12,7 +12,6 @@ permissions:
 
 jobs:
   build:
-    name: ${{ github.event.client_payload.buildType == 'aab' && 'Building AAB' || 'Building APK' }}
     runs-on: ubuntu-latest
 
     steps:
@@ -251,6 +250,18 @@ jobs:
           root = Path("myapp")
           assets = root / "app/src/main/assets"
           java_dir = root / "app/src/main/java" / Path(*package_name.split("."))
+
+          # Reject a mistakenly packaged Studio editor instead of shipping it as the app.
+          import re
+          entry = project / "index.html"
+          if not entry.is_file():
+              raise SystemExit("ERROR: Project index.html is missing.")
+          entry_html = entry.read_text(encoding="utf-8", errors="replace")
+          if (re.search(r'id=["\']codeEditor["\']', entry_html, re.I)
+              and re.search(r'id=["\']fileTreeContainer["\']', entry_html, re.I)
+              and re.search(r'let\s+virtualFileSystem\s*=', entry_html)
+              and 'web app studio' in entry_html.lower()):
+              raise SystemExit("ERROR: Project index.html contains the Studio editor, not the app. Restore the app HTML and rebuild.")
 
           # Start with a clean APK assets directory, then copy the COMPLETE
           # uploaded project tree. This is required for separate-file projects
@@ -724,7 +735,7 @@ jobs:
 
                       resized = ImageOps.contain(
                           image,
-                          (size, size),
+                          (round(size * 0.68), round(size * 0.68)),
                           method=Image.Resampling.LANCZOS
                       )
 
