@@ -1,6 +1,6 @@
-name: Build Real APK
+name: Build APK / AAB
 
-run-name: Build APK ${{ github.event.client_payload.buildId }}
+run-name: ${{ github.event.client_payload.buildType == 'aab' && 'Build AAB' || 'Build APK' }} ${{ github.event.client_payload.buildId }}
 
 on:
   repository_dispatch:
@@ -12,6 +12,7 @@ permissions:
 
 jobs:
   build:
+    name: ${{ github.event.client_payload.buildType == 'aab' && 'Building AAB' || 'Building APK' }}
     runs-on: ubuntu-latest
 
     steps:
@@ -3568,6 +3569,9 @@ jobs:
               }
               public void onHostDestroy() {
                   destroyed = true;
+                  for (NativeAd ad : slotAds.values()) ad.destroy();
+                  for (NativeAdView view : slotViews.values()) view.destroy();
+                  slotAds.clear(); slotViews.clear(); slotRects.clear(); slotLoading.clear();
                   openPending = false;
                   appOpenAd = null;
               }
@@ -3797,98 +3801,84 @@ jobs:
                   });
               }
 
-              private void loadNative() {
-                  if (nativeId.isEmpty()) return;
+              // Native ads are only created for explicit HTML slots. No default overlay.
+              private final java.util.Map<String, NativeAd> slotAds = new java.util.HashMap<>();
+              private final java.util.Map<String, NativeAdView> slotViews = new java.util.HashMap<>();
+              private final java.util.Set<String> slotLoading = new java.util.HashSet<>();
+              private final java.util.Map<String, float[]> slotRects = new java.util.HashMap<>();
 
-                  AdLoader loader = new AdLoader.Builder(activity, nativeId)
-                      .forNativeAd(ad -> {
-                          if (nativeAd != null) {
-                              nativeAd.destroy();
-                          }
-                          nativeAd = ad;
-                      })
-                      .withNativeAdOptions(new NativeAdOptions.Builder().build())
-                      .withAdListener(new AdListener() {
-                          @Override
-                          public void onAdFailedToLoad(LoadAdError error) {
-                              nativeAd = null;
-                          }
-                      })
-                      .build();
+              private void loadNative() { /* Slots load on demand. */ }
 
-                  loader.loadAd(new AdRequest.Builder().build());
+              private void placeNative(String id) {
+                  NativeAdView view = slotViews.get(id);
+                  float[] r = slotRects.get(id);
+                  if (view == null || r == null) return;
+                  int[] web = new int[2], root = new int[2];
+                  webView.getLocationInWindow(web);
+                  View content = activity.findViewById(android.R.id.content);
+                  content.getLocationInWindow(root);
+                  float scale = webView.getWidth() / Math.max(1f, r[4]);
+                  FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                      Math.round(r[2] * scale), Math.round(r[3] * scale), Gravity.TOP | Gravity.LEFT);
+                  lp.leftMargin = web[0] - root[0] + Math.round(r[0] * scale);
+                  lp.topMargin = web[1] - root[1] + Math.round(r[1] * scale);
+                  view.setLayoutParams(lp);
+                  view.setVisibility(View.VISIBLE);
               }
 
               @JavascriptInterface
-              public void showNative() {
+              public void showNative() { /* No implicit placement. Use WASAds.showNative(slotId). */ }
+
+              @JavascriptInterface
+              public void showNativeAt(String id, float x, float y, float w, float h, float viewport) {
+                  if (id == null || id.isEmpty() || nativeId.isEmpty() || w < 100 || h < 90 || viewport <= 0) return;
                   activity.runOnUiThread(() -> {
-                      if (nativeAd == null) {
-                          loadNative();
-                          return;
-                      }
+                      if (destroyed) return;
+                      slotRects.put(id, new float[]{x,y,w,h,viewport});
+                      if (slotViews.containsKey(id)) { placeNative(id); return; }
+                      if (!slotLoading.add(id)) return;
+                      new AdLoader.Builder(activity, nativeId).forNativeAd(ad -> {
+                          slotLoading.remove(id);
+                          if (destroyed || !slotRects.containsKey(id)) { ad.destroy(); return; }
+                          NativeAdView v = new NativeAdView(activity);
+                          android.widget.LinearLayout box = new android.widget.LinearLayout(activity);
+                          box.setOrientation(android.widget.LinearLayout.VERTICAL);
+                          box.setPadding(12, 8, 12, 8);
+                          box.setBackgroundColor(Color.WHITE);
+                          TextView attribution = new TextView(activity);
+                          attribution.setText("Ad"); attribution.setTextColor(Color.DKGRAY); attribution.setTextSize(12);
+                          TextView headline = new TextView(activity);
+                          headline.setTextColor(Color.BLACK); headline.setTextSize(16); headline.setMaxLines(2);
+                          headline.setText(ad.getHeadline());
+                          TextView body = new TextView(activity);
+                          body.setTextColor(Color.DKGRAY); body.setTextSize(13); body.setMaxLines(2); body.setText(ad.getBody());
+                          TextView cta = new TextView(activity);
+                          cta.setTextColor(Color.WHITE); cta.setBackgroundColor(Color.rgb(30,100,210));
+                          cta.setText(ad.getCallToAction()); cta.setPadding(12,6,12,6);
+                          com.google.android.gms.ads.nativead.MediaView media = new com.google.android.gms.ads.nativead.MediaView(activity);
+                          box.addView(attribution); box.addView(headline);
+                          box.addView(media, new android.widget.LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+                          box.addView(body); box.addView(cta);
+                          v.addView(box); v.setHeadlineView(headline); v.setBodyView(body); v.setCallToActionView(cta); v.setMediaView(media);
+                          media.setMediaContent(ad.getMediaContent());
+                          v.setNativeAd(ad);
+                          slotAds.put(id, ad); slotViews.put(id, v);
+                          activity.addContentView(v, new FrameLayout.LayoutParams(1,1));
+                          placeNative(id);
+                      }).withAdListener(new AdListener() {
+                          @Override public void onAdFailedToLoad(LoadAdError error) {
+                              slotLoading.remove(id); slotRects.remove(id);
+                          }
+                      }).build().loadAd(new AdRequest.Builder().build());
+                  });
+              }
 
-                      NativeAdView adView = new NativeAdView(activity);
-                      FrameLayout container = new FrameLayout(activity);
-                      container.setBackgroundColor(Color.WHITE);
-                      container.setPadding(12, 8, 12, 8);
-
-                      TextView headline = new TextView(activity);
-                      headline.setTextColor(Color.BLACK);
-                      headline.setTextSize(16);
-                      headline.setMaxLines(2);
-
-                      TextView body = new TextView(activity);
-                      body.setTextColor(Color.DKGRAY);
-                      body.setTextSize(13);
-
-                      TextView button = new TextView(activity);
-                      button.setTextColor(Color.WHITE);
-                      button.setBackgroundColor(Color.rgb(30, 100, 210));
-                      button.setPadding(18, 10, 18, 10);
-
-                      FrameLayout.LayoutParams headlineParams =
-                          new FrameLayout.LayoutParams(
-                              ViewGroup.LayoutParams.MATCH_PARENT,
-                              ViewGroup.LayoutParams.WRAP_CONTENT
-                          );
-
-                      FrameLayout.LayoutParams bodyParams =
-                          new FrameLayout.LayoutParams(
-                              ViewGroup.LayoutParams.MATCH_PARENT,
-                              ViewGroup.LayoutParams.WRAP_CONTENT
-                          );
-                      bodyParams.topMargin = 48;
-
-                      FrameLayout.LayoutParams buttonParams =
-                          new FrameLayout.LayoutParams(
-                              ViewGroup.LayoutParams.WRAP_CONTENT,
-                              ViewGroup.LayoutParams.WRAP_CONTENT
-                          );
-                      buttonParams.topMargin = 92;
-
-                      container.addView(headline, headlineParams);
-                      container.addView(body, bodyParams);
-                      container.addView(button, buttonParams);
-
-                      adView.addView(container);
-                      adView.setHeadlineView(headline);
-                      adView.setBodyView(body);
-                      adView.setCallToActionView(button);
-
-                      headline.setText(nativeAd.getHeadline());
-                      body.setText(nativeAd.getBody());
-                      button.setText(nativeAd.getCallToAction());
-
-                      adView.setNativeAd(nativeAd);
-
-                      FrameLayout.LayoutParams params =
-                          new FrameLayout.LayoutParams(
-                              ViewGroup.LayoutParams.MATCH_PARENT,
-                              ViewGroup.LayoutParams.WRAP_CONTENT,
-                              Gravity.BOTTOM
-                          );
-
-                      activity.addContentView(adView, params);
+              @JavascriptInterface
+              public void hideNative(String id) {
+                  activity.runOnUiThread(() -> {
+                      slotRects.remove(id);
+                      NativeAdView v = slotViews.get(id);
+                      if (v != null) v.setVisibility(View.GONE);
                   });
               }
 
@@ -3988,6 +3978,7 @@ jobs:
               if (typeof window[name] !== 'function') window[name] = function(){
                 try {
                   if (!bridge.isReady()) return false;
+                  if (name === 'showNative') return window.WASNativeSlots ? window.WASNativeSlots.show(arguments[0]) : false;
                   if (name === 'showBanner') window.__wasBannerManual = true;
                   if (name === 'hideBanner') window.__wasBannerManual = true;
                   if (name === 'showBanner' && typeof bridge.showBannerAt === 'function') bridge.showBannerAt(arguments[0] || 'bottom');
@@ -3997,6 +3988,30 @@ jobs:
                 catch(e) { console.warn('AdMob '+name, e); return false; }
               };
             });
+            // Native slots are opt-in. HTML controls placement and scrolling.
+            var nativeSlots = Object.create(null), nativeFrame = 0;
+            function syncNative() {
+              nativeFrame = 0;
+              Object.keys(nativeSlots).forEach(function(id){
+                var el = document.getElementById(id), slot = nativeSlots[id];
+                if (!el) { if (slot.visible) bridge.hideNative(id); slot.visible = false; return; }
+                var r = el.getBoundingClientRect(), vw = document.documentElement.clientWidth, vh = window.innerHeight;
+                var visible = r.width >= 100 && r.height >= 90 && r.left >= 0 && r.top >= 0 && r.right <= vw && r.bottom <= vh && !!el.getClientRects().length;
+                if (visible) { bridge.showNativeAt(id, r.left, r.top, r.width, r.height, vw); slot.visible = true; }
+                else if (slot.visible) { bridge.hideNative(id); slot.visible = false; }
+              });
+            }
+            function scheduleNative(){ if (!nativeFrame) nativeFrame = requestAnimationFrame(syncNative); }
+            window.WASNativeSlots = {
+              show: function(id){ if (!id || !document.getElementById(id) || !bridge.showNativeAt) return false;
+                nativeSlots[id] = nativeSlots[id] || {visible:false}; scheduleNative(); return true; },
+              hide: function(id){ if (nativeSlots[id]) { delete nativeSlots[id]; bridge.hideNative(id); } },
+              refresh: scheduleNative
+            };
+            window.addEventListener('scroll', scheduleNative, true);
+            window.addEventListener('resize', scheduleNative);
+            if (window.visualViewport) window.visualViewport.addEventListener('resize', scheduleNative);
+            if (window.MutationObserver) new MutationObserver(scheduleNative).observe(document.documentElement, {childList:true, subtree:true, attributes:true, attributeFilter:['style','class','hidden']});
             window.onAdRewardEarned = window.onAdRewardEarned || function(){};
             // Request the configured banner once the native SDK is ready.
             // Banner auto-loads at bottom; showBanner(position) can move it. Fullscreen ads are manual.
