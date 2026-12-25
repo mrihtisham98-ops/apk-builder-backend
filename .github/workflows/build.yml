@@ -4189,43 +4189,50 @@ jobs:
           unzip -q /tmp/gradle.zip -d /tmp
           /tmp/gradle-8.11.1/bin/gradle wrapper --gradle-version 8.11.1 --project-dir myapp
 
-      # Protect only the generated app assets, never the editor source.
-      - name: Protect app JavaScript (APK and AAB)
+      # Obfuscate generated app scripts only; never modify editor sources.
+      - name: Protect app scripts (APK and AAB)
         run: |
           set -euo pipefail
           WORK="$(mktemp -d)"
           trap 'rm -rf "$WORK"' EXIT
           cd "$WORK"
           npm init -y >/dev/null
-          npm install --no-audit --no-fund --save-exact esbuild@0.25.0
+          npm install --no-audit --no-fund --save-exact esbuild@0.25.0 javascript-obfuscator@4.1.1
           export WAS_ASSET_ROOT="$GITHUB_WORKSPACE/myapp/app/src/main/assets"
           node <<'WASPROTECT'
-          const fs = require('fs'), path = require('path'), esbuild = require('esbuild');
+          const fs = require('fs'), path = require('path');
+          const esbuild = require('esbuild'), obfuscator = require('javascript-obfuscator');
           const root = process.env.WAS_ASSET_ROOT;
-          const options = {minifyWhitespace:true, minifyIdentifiers:true, minifySyntax:false, keepNames:true, target:'esnext', legalComments:'inline', charset:'utf8'};
-          let count = 0;
-          function protect(code, name, inline=false) {
+          const opts = {compact:true, controlFlowFlattening:false, deadCodeInjection:false,
+            debugProtection:false, disableConsoleOutput:false, selfDefending:false,
+            renameGlobals:false, renameProperties:false, stringArray:true,
+            stringArrayThreshold:0.5, stringArrayEncoding:['base64'],
+            unicodeEscapeSequence:false, sourceMap:false};
+          function protect(code,name,inline=false) {
             try {
-              const result = esbuild.transformSync(code, {...options, loader:'js', sourcefile:name, ...(inline ? {supported:{'inline-script':true}} : {})});
-              count++; return result.code;
-            } catch (_) { throw Error('JavaScript protection failed in ' + name + '. Build blocked.'); }
+              const mini=esbuild.transformSync(code,{loader:'js',target:'esnext',minifyWhitespace:true,
+                minifyIdentifiers:true,keepNames:true,legalComments:'inline',
+                ...(inline ? {supported:{'inline-script':true}} : {})}).code;
+              // Do not rename global names: HTML handlers and native bridges may use them.
+              let result=obfuscator.obfuscate(mini,opts).getObfuscatedCode();
+              if (inline && /<\/script/i.test(result)) throw Error('Unsafe inline script');
+              new (require('vm').Script)(result,{filename:name});
+              return result;
+            } catch (_) { throw Error('Protection failed in '+name+'. Build blocked.'); }
           }
-          // Only process app scripts, not generated bridges, vendor bundles or source maps.
+          let count=0;
           for (const name of ['script.js','notification.js','splash-screen.js']) {
-            const file = path.join(root,name);
-            if (fs.existsSync(file)) fs.writeFileSync(file,protect(fs.readFileSync(file,'utf8'),name));
+            const file=path.join(root,name);
+            if(fs.existsSync(file)) {fs.writeFileSync(file,protect(fs.readFileSync(file,'utf8'),name)); count++;}
           }
-          const file = path.join(root,'index.html');
-          let html = fs.readFileSync(file,'utf8');
-          // Skip comments, external scripts, JSON, modules and injected native bridges.
-          // Inline classic scripts are transformed separately; top-level names stay global.
-          html = html.replace(/<!--[\s\S]*?-->|<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi, (whole, attrs, body) => {
-            if (attrs === undefined || /\bsrc\s*=|\bid\s*=|\btype\s*=/i.test(attrs) || !body.trim()) return whole;
-            const out = protect(body,'index.html inline script',true);
-            return '<script'+attrs+'>'+out+'</script>';
+          const file=path.join(root,'index.html');
+          let html=fs.readFileSync(file,'utf8');
+          html=html.replace(/<!--[\s\S]*?-->|<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi,(whole,attrs,body)=>{
+            if(attrs===undefined || /\bsrc\s*=|\bid\s*=|\btype\s*=/i.test(attrs) || !body.trim()) return whole;
+            count++; return '<script'+attrs+'>'+protect(body,'index.html inline script',true)+'</script>';
           });
           fs.writeFileSync(file,html);
-          console.log('Protected JavaScript blocks:',count,'(build copy only).');
+          console.log('Protected JavaScript blocks:',count,'(build copy only). HTML markup, CSS and assets remain readable.');
           WASPROTECT
 
       - name: Build APK
