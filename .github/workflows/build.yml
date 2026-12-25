@@ -4240,7 +4240,19 @@ jobs:
         run: |
           cd myapp
           chmod +x gradlew
-          ./gradlew --no-daemon --stacktrace assembleDebug
+          # APK is non-debuggable; retain the existing debug signing identity
+          # for local APK testing. AAB uses the separate user upload key.
+          cat >> app/build.gradle <<'GRADLE'
+          android {
+              buildTypes {
+                  release {
+                      debuggable false
+                      signingConfig signingConfigs.debug
+                  }
+              }
+          }
+          GRADLE
+          ./gradlew --no-daemon --stacktrace assembleRelease
 
       # Verify the actual APK before publishing it. A successful Gradle task
       # alone is not enough: the file must be a readable, signed Android APK.
@@ -4250,8 +4262,8 @@ jobs:
           BUILD_ID: ${{ github.event.client_payload.buildId }}
         run: |
           set -euo pipefail
-          SOURCE_APK="myapp/app/build/outputs/apk/debug/app-debug.apk"
-          APK="myapp/app/build/outputs/apk/debug/app-${BUILD_ID}.apk"
+          SOURCE_APK="myapp/app/build/outputs/apk/release/app-release.apk"
+          APK="myapp/app/build/outputs/apk/release/app-${BUILD_ID}.apk"
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
 
           if [ ! -s "$SOURCE_APK" ]; then
@@ -4275,6 +4287,10 @@ jobs:
               echo "ERROR: APK manifest/package metadata could not be read."
               exit 1
             fi
+            if printf '%s\\n' "$BADGING" | grep -q '^application-debuggable'; then
+              echo "ERROR: APK is debuggable; refusing to publish."
+              exit 1
+            fi
             echo "APK package metadata: $PACKAGE_LINE"
             printf '%s\n' "$BADGING" | grep -E '^(sdkVersion|targetSdkVersion):' || true
           fi
@@ -4295,7 +4311,7 @@ jobs:
           BUILD_ID: ${{ github.event.client_payload.buildId }}
         run: |
           set -euo pipefail
-          APK="myapp/app/build/outputs/apk/debug/app-${BUILD_ID}.apk"
+          APK="myapp/app/build/outputs/apk/release/app-${BUILD_ID}.apk"
           TAG="apk-${BUILD_ID}"
 
           if [ ! -s "$APK" ]; then
