@@ -4203,11 +4203,43 @@ jobs:
           const fs = require('fs'), path = require('path');
           const esbuild = require('esbuild'), obfuscator = require('javascript-obfuscator');
           const root = process.env.WAS_ASSET_ROOT;
-          const opts = {compact:true, controlFlowFlattening:false, deadCodeInjection:false,
-            debugProtection:false, disableConsoleOutput:false, selfDefending:false,
-            renameGlobals:false, renameProperties:false, stringArray:true,
-            stringArrayThreshold:0.5, stringArrayEncoding:['base64'],
-            unicodeEscapeSequence:false, sourceMap:false};
+          const opts = {
+            compact:true,
+            // Flatten + inject dead branches: makes control flow far harder to follow.
+            // Thresholds kept moderate (not 1.0) so game/animation loops are not
+            // meaningfully slowed on low-end devices. Raise if you only ship simple apps.
+            controlFlowFlattening:true, controlFlowFlatteningThreshold:0.75,
+            deadCodeInjection:true, deadCodeInjectionThreshold:0.35,
+            // Left OFF on purpose: debugProtection spams `debugger;` loops whenever
+            // devtools/remote-inspect is open and can hang the WebView during your own
+            // testing. disableConsoleOutput left OFF so console-based debugging/bridges
+            // that read console output keep working. Flip both to true for a final
+            // release build once you've fully tested on-device.
+            debugProtection:false, disableConsoleOutput:false,
+            // Breaks naive js-beautify / AST-deobfuscation attempts.
+            selfDefending:true,
+            // REQUIRED false: index.html onclick="..." attributes and the native
+            // Android/iOS JS bridge call these functions/properties by their exact
+            // original name. Renaming either breaks the app. Do not change these two.
+            renameGlobals:false, renameProperties:false,
+            // Local (non-global) identifiers get short, meaningless hex names.
+            identifierNamesGenerator:'hexadecimal',
+            numbersToExpressions:true, simplify:true,
+            // Literal strings are chopped up before being hidden in the string array,
+            // so even a decoded array entry isn't a readable whole string.
+            splitStrings:true, splitStringsChunkLength:6,
+            stringArray:true, stringArrayThreshold:1,
+            stringArrayEncoding:['rc4'],
+            stringArrayCallsTransform:true, stringArrayCallsTransformThreshold:0.85,
+            stringArrayIndexesType:['hexadecimal-number'], stringArrayIndexShift:true,
+            stringArrayRotate:true, stringArrayShuffle:true,
+            stringArrayWrappersChainedCalls:true, stringArrayWrappersCount:3,
+            stringArrayWrappersParametersMaxCount:4, stringArrayWrappersType:'function',
+            // Left OFF: can break property access coming from outside this script
+            // (native bridge reading window.SomeObject.someKey, etc.).
+            transformObjectKeys:false,
+            unicodeEscapeSequence:false, sourceMap:false
+          };
           function protect(code,name,inline=false) {
             try {
               const mini=esbuild.transformSync(code,{loader:'js',target:'esnext',minifyWhitespace:true,
