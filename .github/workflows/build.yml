@@ -4235,6 +4235,42 @@ jobs:
           console.log('Protected JavaScript blocks:',count,'(build copy only). HTML markup, CSS and assets remain readable.');
           WASPROTECT
 
+      # Conservative build-copy-only HTML/CSS optimization. Not encryption.
+      - name: Optimize generated HTML and CSS
+        run: |
+          set -euo pipefail
+          WORK="$(mktemp -d)"
+          trap 'rm -rf "$WORK"' EXIT
+          cd "$WORK"
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund --save-exact html-minifier-terser@7.2.0 esbuild@0.25.0
+          export WAS_ASSET_ROOT="$GITHUB_WORKSPACE/myapp/app/src/main/assets"
+          node <<'WASOPT'
+          const fs = require('fs'), path = require('path');
+          const {minify} = require('html-minifier-terser');
+          const esbuild = require('esbuild');
+          (async () => {
+            const root = process.env.WAS_ASSET_ROOT;
+            const html = path.join(root, 'index.html');
+            if (!fs.existsSync(html)) throw Error('Missing index.html');
+            // Preserve whitespace, scripts, attributes and inline styles for compatibility.
+            const original = fs.readFileSync(html, 'utf8');
+            const output = await minify(original, {removeComments:true,
+              ignoreCustomComments:[/^!/, /^\s*\[if/i], collapseWhitespace:false,
+              minifyJS:false, minifyCSS:false, removeOptionalTags:false,
+              removeAttributeQuotes:false, removeEmptyAttributes:false});
+            if (!output.trim()) throw Error('Empty HTML output');
+            fs.writeFileSync(html, output);
+            const css = path.join(root, 'style.css');
+            if (fs.existsSync(css)) {
+              const result = esbuild.transformSync(fs.readFileSync(css,'utf8'),
+                {loader:'css', minify:true, legalComments:'inline'});
+              fs.writeFileSync(css, result.code);
+            }
+            console.log('Build copy HTML/CSS optimized. This is not encryption.');
+          })().catch(() => { console.error('HTML/CSS optimization failed; build blocked.'); process.exit(1); });
+          WASOPT
+
       - name: Build APK
         if: ${{ github.event.client_payload.buildType != 'aab' }}
         run: |
