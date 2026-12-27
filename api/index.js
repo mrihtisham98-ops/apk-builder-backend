@@ -172,6 +172,24 @@ const r2Client = new S3Client({
     },
 });
 
+// Monthly plan gate: only the server can reserve or finish build credits.
+const PLAN_WORKER_URL = (process.env.PLAN_WORKER_URL || '').replace(/\/+$/, '');
+const BUILD_API_SECRET = process.env.BUILD_API_SECRET;
+async function reservePlanBuild(req, id, kind) {
+    if (!PLAN_WORKER_URL || !BUILD_API_SECRET) throw Object.assign(new Error('Plan backend is not configured.'), {status: 503});
+    const auth = req.get('Authorization') || '';
+    if (!/^Bearer \S+$/.test(auth)) throw Object.assign(new Error('Login required.'), {status: 401});
+    const r = await axios.post(`${PLAN_WORKER_URL}/build/reserve`, {id, kind}, {
+        headers: {Authorization: auth, 'X-Build-Secret': BUILD_API_SECRET}, timeout: 15000, validateStatus: () => true
+    });
+    if (r.status !== 200 || !r.data?.success) throw Object.assign(new Error(r.data?.message || 'Build limit check failed.'), {status: r.status >= 400 && r.status < 500 ? r.status : 503});
+}
+async function finishPlanBuild(id, status) {
+    if (!PLAN_WORKER_URL || !BUILD_API_SECRET) return;
+    try { await axios.post(`${PLAN_WORKER_URL}/build/finish`, {id, status}, {headers: {'X-Build-Secret': BUILD_API_SECRET}, timeout: 15000}); }
+    catch (e) { console.error('Plan finish failed:', id, e.message); }
+}
+
 app.post('/api/r2-upload-url', async (req, res) => {
     try {
         const requiredEnv = ['R2_ACCOUNT_ID', 'R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY', 'R2_BUCKET_NAME'];
@@ -220,10 +238,11 @@ app.post('/api/r2-upload-url', async (req, res) => {
 // ============================================================
 
 app.post('/api/r2-upload-complete', async (req, res) => {
+    let reserved = false;
     try {
         const { buildId, fileKey, appName, packageName, adMob, appIcon, buildType, aabSigning, versionCode, versionName } = req.body;
 
-        if (!buildId || !fileKey) {
+        if (typeof buildId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(buildId) || !fileKey) {
             return res.status(400).json({ success: false, error: 'buildId and fileKey are required' });
         }
 
@@ -358,6 +377,10 @@ app.post('/api/r2-upload-complete', async (req, res) => {
             signingPayload = { encryptedSigningDownloadUrl: keystoreDownloadUrl };
         }
 
+        // Reserve only after validation and before dispatch.
+        await reservePlanBuild(req, buildId, buildType === 'aab' ? 'aab' : 'apk');
+        reserved = true;
+
         // GitHub dispatch trigger karein
         await github.post(`${API}/dispatches`, {
             event_type: 'build_apk',
@@ -380,8 +403,9 @@ app.post('/api/r2-upload-complete', async (req, res) => {
         });
 
     } catch (error) {
+        if (reserved) await finishPlanBuild(req.body.buildId, 'failed');
         console.error('R2 Complete Error:', error.response?.data || error.message);
-        return res.status(500).json({ 
+        return res.status(error.status || 500).json({ 
             success: false, 
             error: error.response?.data?.message || error.message 
         });
@@ -394,6 +418,8 @@ app.post('/api/r2-upload-complete', async (req, res) => {
 // ============================================================
 
 app.post('/api/cloud-build-apk', async (req, res) => {
+    // Prevent bypass of the authenticated, metered build route.
+    return res.status(403).json({success:false, error:'Use the authenticated R2 build route.'});
     let branch = null;
     let buildId = null;
 
@@ -960,6 +986,7 @@ app.post('/api/build-event', async (req, res) => {
         if (!/^[a-f0-9-]{36}$/i.test(buildId) || !wasSafeDeviceId(deviceId) || !['success', 'failure', 'cancelled'].includes(status)) {
             return res.status(400).json({ success: false, error: 'Invalid build event payload.' });
         }
+        await finishPlanBuild(buildId, status === 'success' ? 'success' : 'failed');
         const appName = String(body.appName || 'Your app').slice(0, 60);
         const buildType = String(body.buildType || 'apk').toLowerCase() === 'aab' ? 'aab' : 'apk';
         if (status !== 'success') return res.json({ success: true, notification: 'not_sent', reason: status });
@@ -1004,6 +1031,7 @@ app.get('/api/build-status/:buildId', async (req, res) => {
                 if (requestedBuildType === 'aab' && (!/^sha256:[0-9a-f]{64}$/.test(digest) || !Number.isSafeInteger(selectedAsset.size) || selectedAsset.size <= 0)) {
                     return res.json({ success: true, status: 'failed', error: 'AAB release is missing its SHA-256 digest or size. Rebuild with the updated workflow.' });
                 }
+                await finishPlanBuild(buildId, 'success');
                 return res.json({
                     success: true,
                     status: 'completed',
@@ -1102,6 +1130,7 @@ app.get('/api/build-status/:buildId', async (req, res) => {
             });
         }
 
+        await finishPlanBuild(buildId, 'failed');
         const workflowName = run.name || 'Build Real APK';
         const conclusion = run.conclusion || 'failure';
         let jobName = '';
