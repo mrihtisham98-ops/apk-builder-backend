@@ -231,7 +231,7 @@ app.post('/api/payments/create', async (req,res)=>{
         if(!plan) return res.status(400).json({success:false,message:'Selected plan is unavailable.'});
         const orderId='was_'+crypto.randomBytes(16).toString('hex');
         const amount=Math.round(Number(plan.priceUSD)*100);
-        const trackerResponse=await axios.post(SAFEPAY_HOST+'/order/payments/v3/',{merchant_api_key:process.env.SAFEPAY_API_KEY,intent:'CYBERSOURCE',mode:'payment',currency:'USD',amount,metadata:{order_id:orderId,user_id:user.id,plan_id:plan.id}}, {headers:sfpySecretHeaders(),timeout:20000});
+        const trackerResponse=await axios.post(SAFEPAY_HOST+'/order/payments/v3/',{merchant_api_key:process.env.SAFEPAY_API_KEY,intent:'CYBERSOURCE',mode:'payment',currency:'USD',amount,metadata:{order_id:orderId,plan_id:plan.id}}, {headers:sfpySecretHeaders(),timeout:20000});
         const trackerData=trackerResponse.data?.data||trackerResponse.data;
         const tracker=trackerData?.tracker?.token||trackerData?.tracker?.token;
         if(!tracker||!tracker.startsWith('track_')) throw new Error('Safepay did not return a valid payment tracker.');
