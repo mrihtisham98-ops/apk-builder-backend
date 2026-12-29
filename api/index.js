@@ -241,7 +241,7 @@ app.post('/api/payments/create', async (req,res)=>{
         const redirectUrl='https://apk-backend-ujf8.vercel.app/api/payments/return';
         const cancelUrl='https://apk-backend-ujf8.vercel.app/api/payments/return?cancel=1';
         await workerCall('/internal/payment/create',{orderId,tracker,userId:user.id,planId:plan.id,amountUSD:Number(plan.priceUSD)});
-        const checkout=new URL(SAFEPAY_CHECKOUT_HOST+'/checkout/pay');
+        const checkout=new URL(SAFEPAY_CHECKOUT_HOST+'/embedded/');
         checkout.searchParams.set('tracker',tracker); checkout.searchParams.set('tbt',tbt);
         checkout.searchParams.set('environment',process.env.SAFEPAY_ENV==='production'?'production':'sandbox');
         checkout.searchParams.set('source','hosted'); checkout.searchParams.set('redirect_url',redirectUrl); checkout.searchParams.set('cancel_url',cancelUrl);
