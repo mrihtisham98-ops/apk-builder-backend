@@ -57,7 +57,7 @@ app.options('*', (req, res) => {
 // NOTE: Vercel par ye kaam NAHI karega jab tak
 // VERCEL_SUPPORT_LARGE_REQUEST_BODY=1 set na ho.
 // 4.5 MB default limit Vercel khud enforce karta hai.
-app.use(express.json({ limit: '100mb' }));
+app.use(express.json({ limit: '100mb', verify: (req, res, buf) => { req.rawBody = Buffer.from(buf); } }));
 
 const GITHUB_TOKEN = process.env.GITHUB_TOKEN;
 const GITHUB_REPO = 'mrihtisham98-ops/apk-builder-backend';
@@ -189,6 +189,89 @@ async function finishPlanBuild(id, status) {
     try { await axios.post(`${PLAN_WORKER_URL}/build/finish`, {id, status}, {headers: {'X-Build-Secret': BUILD_API_SECRET}, timeout: 15000}); }
     catch (e) { console.error('Plan finish failed:', id, e.message); }
 }
+
+// Safepay hosted checkout: secrets stay on Vercel, never in editor HTML.
+const SAFEPAY_HOST = process.env.SAFEPAY_ENV === 'production' ? 'https://api.getsafepay.com' : 'https://sandbox.api.getsafepay.com';
+const SAFEPAY_CHECKOUT_HOST = process.env.SAFEPAY_ENV === 'production' ? 'https://getsafepay.com' : 'https://sandbox.api.getsafepay.com';
+function sfpySecretHeaders() { return {'Content-Type':'application/json','X-SFPY-MERCHANT-SECRET':process.env.SAFEPAY_SECRET_KEY}; }
+async function workerCall(path, body) {
+    if (!PLAN_WORKER_URL || !BUILD_API_SECRET) throw Object.assign(new Error('Plan worker payment integration is not configured.'),{status:503});
+    const r=await axios.post(PLAN_WORKER_URL+path,body,{headers:{'X-Build-Secret':BUILD_API_SECRET,'Content-Type':'application/json'},timeout:15000,validateStatus:()=>true});
+    if(r.status<200||r.status>=300||!r.data?.success) throw Object.assign(new Error(r.data?.message||'Plan worker request failed.'),{status:r.status||502});
+    return r.data;
+}
+async function safepayFetchPayment(tracker) {
+    const r=await axios.get(`${SAFEPAY_HOST}/reporter/api/v1/payments/${encodeURIComponent(tracker)}`,{headers:sfpySecretHeaders(),timeout:15000});
+    return r.data?.data || r.data;
+}
+async function activateVerifiedTracker(tracker) {
+    const payment=await safepayFetchPayment(tracker);
+    const t=payment?.tracker || payment?.data?.tracker;
+    if(!t || t.state!=='TRACKER_ENDED') throw new Error('Safepay has not confirmed this payment yet.');
+    const quote=t.purchase_totals?.quote_amount || payment?.purchase_totals?.quote_amount;
+    if(!quote || !Number.isFinite(Number(quote.amount)) || !quote.currency) throw new Error('Safepay payment totals are missing.');
+    await workerCall('/internal/payment/complete',{tracker,amountMinor:Number(quote.amount),currency:String(quote.currency)});
+    return true;
+}
+function findTracker(value) {
+    if(!value||typeof value!=='object') return '';
+    if(typeof value.token==='string'&&value.token.startsWith('track_')) return value.token;
+    for(const v of Object.values(value)){const found=findTracker(v);if(found)return found;}
+    return '';
+}
+app.post('/api/payments/create', async (req,res)=>{
+    try {
+        if(!process.env.SAFEPAY_API_KEY||!process.env.SAFEPAY_SECRET_KEY) return res.status(503).json({success:false,message:'Safepay keys are not configured on Vercel.'});
+        if(!PLAN_WORKER_URL||!BUILD_API_SECRET) return res.status(503).json({success:false,message:'Plan service is not configured.'});
+        const auth=req.get('Authorization')||''; if(!/^Bearer \S+$/.test(auth)) return res.status(401).json({success:false,message:'Login required.'});
+        const me=await axios.get(PLAN_WORKER_URL+'/me',{headers:{Authorization:auth},timeout:12000});
+        const user=me.data?.user; if(!user?.id) return res.status(401).json({success:false,message:'Please login again.'});
+        const plansResponse=await axios.get(PLAN_WORKER_URL+'/plans',{timeout:10000});
+        const plan=(plansResponse.data?.plans||[]).find(p=>p.id===String(req.body?.planId||'')&&p.enabled&&Number(p.priceUSD)>0);
+        if(!plan) return res.status(400).json({success:false,message:'Selected plan is unavailable.'});
+        const orderId='was_'+crypto.randomBytes(16).toString('hex');
+        const amount=Math.round(Number(plan.priceUSD)*100);
+        const trackerResponse=await axios.post(SAFEPAY_HOST+'/order/payments/v3/',{merchant_api_key:process.env.SAFEPAY_API_KEY,intent:'CYBERSOURCE',mode:'payment',currency:'USD',amount,metadata:{order_id:orderId,user_id:user.id,plan_id:plan.id}}, {headers:sfpySecretHeaders(),timeout:20000});
+        const trackerData=trackerResponse.data?.data||trackerResponse.data;
+        const tracker=trackerData?.tracker?.token||trackerData?.tracker?.token;
+        if(!tracker||!tracker.startsWith('track_')) throw new Error('Safepay did not return a valid payment tracker.');
+        const tokenResponse=await axios.post(SAFEPAY_HOST+'/client/passport/v1/token',{}, {headers:sfpySecretHeaders(),timeout:15000});
+        const tbt=tokenResponse.data?.data||tokenResponse.data?.token;
+        if(typeof tbt!=='string'||!tbt) throw new Error('Safepay authentication token was not returned.');
+        const redirectUrl='https://apk-backend-ujf8.vercel.app/api/payments/return';
+        const cancelUrl='https://apk-backend-ujf8.vercel.app/api/payments/return?cancel=1';
+        await workerCall('/internal/payment/create',{orderId,tracker,userId:user.id,planId:plan.id,amountUSD:Number(plan.priceUSD)});
+        const checkout=new URL(SAFEPAY_CHECKOUT_HOST+'/checkout/pay');
+        checkout.searchParams.set('tracker',tracker); checkout.searchParams.set('tbt',tbt);
+        checkout.searchParams.set('environment',process.env.SAFEPAY_ENV==='production'?'production':'sandbox');
+        checkout.searchParams.set('source','hosted'); checkout.searchParams.set('redirect_url',redirectUrl); checkout.searchParams.set('cancel_url',cancelUrl);
+        return res.json({success:true,checkoutUrl:checkout.toString(),orderId});
+    } catch(e) { console.error('Safepay checkout create failed:',e.response?.data||e.message); return res.status(e.status||e.response?.status||502).json({success:false,message:e.message||'Could not start Safepay checkout.'}); }
+});
+app.post('/api/payments/webhook', async (req,res)=>{
+    try {
+        const secret=process.env.SAFEPAY_WEBHOOK_SECRET; const signature=req.get('X-SFPY-SIGNATURE')||'';
+        if(!secret||!req.rawBody||!signature) return res.status(400).send('Webhook signature configuration missing.');
+        const expected=crypto.createHmac('sha512',secret).update(req.rawBody).digest('hex');
+        const a=Buffer.from(expected,'hex'), b=Buffer.from(signature,'hex');
+        if(a.length!==b.length||!crypto.timingSafeEqual(a,b)) return res.status(400).send('Invalid webhook signature.');
+        const event=JSON.parse(req.rawBody.toString('utf8'));
+        if(event.type==='payment.succeeded' && event.data?.success===true){
+            const tracker=findTracker(event.data); if(!tracker) return res.status(400).send('Tracker missing.');
+            await activateVerifiedTracker(tracker);
+        }
+        return res.status(200).json({received:true});
+    } catch(e) { console.error('Safepay webhook failed:',e.response?.data||e.message); return res.status(500).send('Webhook processing failed.'); }
+});
+app.get('/api/payments/return', async (req,res)=>{
+    const tracker=String(req.query.tracker||'');
+    if(req.query.cancel) return res.status(200).send('<!doctype html><meta name="viewport" content="width=device-width"><title>Payment cancelled</title><h2>Payment cancelled</h2><p>You can close this page and return to Web App Studio.</p>');
+    try {
+        if(!/^track_[A-Za-z0-9-]{8,100}$/.test(tracker)) throw new Error('Payment reference is missing.');
+        await activateVerifiedTracker(tracker);
+        return res.status(200).send('<!doctype html><meta name="viewport" content="width=device-width"><title>Payment confirmed</title><h2>Payment confirmed</h2><p>Your Web App Studio plan has been activated. Return to the editor and reopen your profile to refresh your plan.</p>');
+    } catch(e) { console.error('Safepay return verification pending:',e.response?.data||e.message); return res.status(200).send('<!doctype html><meta name="viewport" content="width=device-width"><title>Payment processing</title><h2>Payment is being verified</h2><p>Do not pay again. Return to Web App Studio and refresh your profile in a moment. If the plan does not activate, contact support with your Safepay tracker reference.</p>'); }
+});
 
 app.post('/api/r2-upload-url', async (req, res) => {
     try {
