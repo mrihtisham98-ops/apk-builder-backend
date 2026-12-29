@@ -201,7 +201,7 @@ async function workerCall(path, body) {
     return r.data;
 }
 async function safepayFetchPayment(tracker) {
-    const r=await axios.get(`${SAFEPAY_HOST}/reporter/api/v1/payments/${encodeURIComponent(tracker)}`,{headers:sfpySecretHeaders(),timeout:15000});
+    const r=await axios.get(`${SAFEPAY_HOST}/reporter/api/v2/payments/${encodeURIComponent(tracker)}`,{headers:sfpySecretHeaders(),timeout:15000});
     return r.data?.data || r.data;
 }
 async function activateVerifiedTracker(tracker) {
@@ -246,7 +246,12 @@ app.post('/api/payments/create', async (req,res)=>{
         checkout.searchParams.set('environment',process.env.SAFEPAY_ENV==='production'?'production':'sandbox');
         checkout.searchParams.set('source','hosted'); checkout.searchParams.set('redirect_url',redirectUrl); checkout.searchParams.set('cancel_url',cancelUrl);
         return res.json({success:true,checkoutUrl:checkout.toString(),orderId});
-    } catch(e) { console.error('Safepay checkout create failed:',e.response?.data||e.message); return res.status(e.status||e.response?.status||502).json({success:false,message:e.message||'Could not start Safepay checkout.'}); }
+    } catch(e) {
+        const providerData=e.response?.data;
+        const providerMessage=providerData?.message||providerData?.status?.message||providerData?.error?.message||e.message||'Could not start Safepay checkout.';
+        console.error('Safepay checkout create failed:',providerData||e.message);
+        return res.status(e.status||e.response?.status||502).json({success:false,message:String(providerMessage).slice(0,500),providerStatus:e.response?.status||null});
+    }
 });
 app.post('/api/payments/webhook', async (req,res)=>{
     try {
