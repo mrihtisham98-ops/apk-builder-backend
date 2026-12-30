@@ -202,20 +202,33 @@ async function workerCall(path, body) {
 }
 async function safepayFetchPayment(tracker) {
     const r=await axios.get(`${SAFEPAY_HOST}/reporter/api/v1/payments/${encodeURIComponent(tracker)}`,{headers:sfpySecretHeaders(),timeout:15000});
-    return r.data?.data || r.data;
+    return r.data;
 }
 async function activateVerifiedTracker(tracker) {
-    const payment=await safepayFetchPayment(tracker);
-    const t=payment?.tracker || payment;
-    if(!t || t.token!==tracker || t.state!=='TRACKER_ENDED') throw new Error('Safepay has not confirmed this payment yet.');
-    if(t.environment !== (process.env.SAFEPAY_ENV==='production'?'production':'sandbox') || t.mode!=='payment') throw new Error('Safepay payment environment or mode mismatch.');
+    const response=await safepayFetchPayment(tracker);
+    // Safepay Reporter normally returns {data:{tracker:{...}}}; tolerate documented wrapper variants.
+    const t=response?.data?.tracker || response?.data || response?.tracker || response;
+    const diagnostics={requestedTracker:tracker,returnedTracker:t?.token||null,state:t?.state||null,environment:t?.environment||null,mode:t?.mode||null,intent:t?.intent||null,baseCurrency:t?.purchase_totals?.base_amount?.currency||null,quoteCurrency:t?.purchase_totals?.quote_amount?.currency||null,baseAmount:t?.purchase_totals?.base_amount?.amount??null,quoteAmount:t?.purchase_totals?.quote_amount?.amount??null,reporterStatus:response?.status?.message||null};
+    if(!t || t.token!==tracker || t.state!=='TRACKER_ENDED') {
+        console.error('Safepay tracker not in paid terminal state:',diagnostics);
+        throw new Error('Safepay tracker is not confirmed as TRACKER_ENDED. Check Vercel logs for tracker diagnostics.');
+    }
+    if(t.environment !== (process.env.SAFEPAY_ENV==='production'?'production':'sandbox') || t.mode!=='payment') {
+        console.error('Safepay tracker environment/mode mismatch:',diagnostics);
+        throw new Error('Safepay payment environment or mode mismatch.');
+    }
     const totals=t.purchase_totals;
     const quote=[totals?.base_amount,totals?.quote_amount].find(v=>v && String(v.currency).toUpperCase()==='USD');
-    if(!quote || !Number.isSafeInteger(Number(quote.amount)) || Number(quote.amount)<=0) throw new Error('Safepay USD payment totals are missing.');
+    if(!quote || !Number.isSafeInteger(Number(quote.amount)) || Number(quote.amount)<=0) {
+        console.error('Safepay tracker USD totals missing/invalid:',diagnostics);
+        throw new Error('Safepay USD payment totals are missing or invalid.');
+    }
     await workerCall('/internal/payment/complete',{tracker,amountMinor:Number(quote.amount),currency:'USD'});
+    console.log('Safepay payment verified and plan activation forwarded:',{...diagnostics,amountMinor:Number(quote.amount)});
     return true;
 }
 function findTracker(value) {
+    if(typeof value==='string'&&value.startsWith('track_')) return value;
     if(!value||typeof value!=='object') return '';
     if(typeof value.token==='string'&&value.token.startsWith('track_')) return value.token;
     for(const v of Object.values(value)){const found=findTracker(v);if(found)return found;}
@@ -264,7 +277,7 @@ app.post('/api/payments/webhook', async (req,res)=>{
         if(a.length!==b.length||!crypto.timingSafeEqual(a,b)) return res.status(400).send('Invalid webhook signature.');
         const event=JSON.parse(req.rawBody.toString('utf8'));
         if(event.type==='payment.succeeded' && event.data?.success===true){
-            const tracker=findTracker(event.data); if(!tracker) return res.status(400).send('Tracker missing.');
+            const tracker=findTracker(event.data?.tracker || event.data); if(!tracker) return res.status(400).send('Tracker missing.');
             await activateVerifiedTracker(tracker);
         }
         return res.status(200).json({received:true});
