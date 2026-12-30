@@ -201,16 +201,18 @@ async function workerCall(path, body) {
     return r.data;
 }
 async function safepayFetchPayment(tracker) {
-    const r=await axios.get(`${SAFEPAY_HOST}/reporter/api/v2/payments/${encodeURIComponent(tracker)}`,{headers:sfpySecretHeaders(),timeout:15000});
+    const r=await axios.get(`${SAFEPAY_HOST}/reporter/api/v1/payments/${encodeURIComponent(tracker)}`,{headers:sfpySecretHeaders(),timeout:15000});
     return r.data?.data || r.data;
 }
 async function activateVerifiedTracker(tracker) {
     const payment=await safepayFetchPayment(tracker);
-    const t=payment?.tracker || payment?.data?.tracker;
-    if(!t || t.state!=='TRACKER_ENDED') throw new Error('Safepay has not confirmed this payment yet.');
-    const quote=t.purchase_totals?.quote_amount || payment?.purchase_totals?.quote_amount;
-    if(!quote || !Number.isFinite(Number(quote.amount)) || !quote.currency) throw new Error('Safepay payment totals are missing.');
-    await workerCall('/internal/payment/complete',{tracker,amountMinor:Number(quote.amount),currency:String(quote.currency)});
+    const t=payment?.tracker || payment;
+    if(!t || t.token!==tracker || t.state!=='TRACKER_ENDED') throw new Error('Safepay has not confirmed this payment yet.');
+    if(t.environment !== (process.env.SAFEPAY_ENV==='production'?'production':'sandbox') || t.mode!=='payment') throw new Error('Safepay payment environment or mode mismatch.');
+    const totals=t.purchase_totals;
+    const quote=[totals?.base_amount,totals?.quote_amount].find(v=>v && String(v.currency).toUpperCase()==='USD');
+    if(!quote || !Number.isSafeInteger(Number(quote.amount)) || Number(quote.amount)<=0) throw new Error('Safepay USD payment totals are missing.');
+    await workerCall('/internal/payment/complete',{tracker,amountMinor:Number(quote.amount),currency:'USD'});
     return true;
 }
 function findTracker(value) {
