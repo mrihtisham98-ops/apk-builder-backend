@@ -1914,8 +1914,8 @@ jobs:
               obj=json.loads(maps[0]['body'])
               if obj.get('scopes'): raise SystemExit('ERROR: Scoped import maps require manual bundling.')
               mapping=obj.get('imports',{})
-              if not isinstance(mapping,dict) or any(not isinstance(v,str) or not v.startswith(('https://','http://')) for v in mapping.values()):
-                  raise SystemExit('ERROR: Only absolute HTTP(S) import map targets supported.')
+              if not isinstance(mapping,dict) or any(not isinstance(v,str) or not v.startswith(('https://','http://','./','../')) for v in mapping.values()):
+                  raise SystemExit('ERROR: Import map targets must be HTTP(S) or relative paths.')
           jobs=[]; replacements=[]
           for i,m in enumerate(modules):
               src=attr(m['attrs'],'src')
@@ -1947,7 +1947,7 @@ jobs:
           const remote = s => /^https?:\/\//i.test(s);
           function resolveMap(s, base) {
             let keys=Object.keys(maps).filter(k=>s===k || (k.endsWith('/') && s.startsWith(k))).sort((a,b)=>b.length-a.length);
-            if(keys.length) {let k=keys[0]; return new URL(maps[k]+s.slice(k.length),base).href;}
+            if(keys.length) {let k=keys[0]; return new URL(maps[k]+s.slice(k.length),remote(maps[k])?base:pathToFileURL(path.join(root,'index.html')).href).href;}
             return s;
           }
           (async()=>{
@@ -1977,7 +1977,7 @@ jobs:
              return {contents:data,loader:/json/i.test(type)||/\.json(?:\?|$)/i.test(args.path)?'json':'js'};
             });
            }};
-           await esbuild.build({entryPoints:['wasentry'],outfile:path.join(root,job.out),bundle:true,format:'esm',platform:'browser',target:'chrome80',plugins:[plugin],logLevel:'warning'});
+           await esbuild.build({entryPoints:['wasentry'],outfile:path.join(root,job.out),bundle:true,format:'esm',platform:'browser',target:'chrome89',plugins:[plugin],logLevel:'warning'});
           }
           })().catch(e=>{console.error(e);process.exit(1)});
           WASJS
