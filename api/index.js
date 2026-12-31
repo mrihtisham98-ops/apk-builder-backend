@@ -241,8 +241,15 @@ app.post('/api/payments/create', async (req,res)=>{
         const auth=req.get('Authorization')||''; if(!/^Bearer \S+$/.test(auth)) return res.status(401).json({success:false,message:'Login required.'});
         const me=await axios.get(PLAN_WORKER_URL+'/me',{headers:{Authorization:auth},timeout:12000});
         const user=me.data?.user; if(!user?.id) return res.status(401).json({success:false,message:'Please login again.'});
-        const plansResponse=await axios.get(PLAN_WORKER_URL+'/plans',{timeout:10000});
-        const plan=(plansResponse.data?.plans||[]).find(p=>p.id===String(req.body?.planId||'')&&p.enabled&&Number(p.priceUSD)>0);
+        const requestedPlanId=String(req.body?.planId||'');
+        let plan=null;
+        if (/^remove_ads_(1month|2month|4month)$/.test(requestedPlanId)) {
+            const adsPlansResponse=await axios.get(PLAN_WORKER_URL+'/remove-ads/plans',{timeout:10000});
+            plan=(adsPlansResponse.data?.plans||[]).find(p=>p.id===requestedPlanId&&p.enabled&&Number(p.priceUSD)>0);
+        } else {
+            const plansResponse=await axios.get(PLAN_WORKER_URL+'/plans',{timeout:10000});
+            plan=(plansResponse.data?.plans||[]).find(p=>p.id===requestedPlanId&&p.enabled&&Number(p.priceUSD)>0);
+        }
         if(!plan) return res.status(400).json({success:false,message:'Selected plan is unavailable.'});
         const orderId='was_'+crypto.randomBytes(16).toString('hex');
         const amount=Math.round(Number(plan.priceUSD)*100);
