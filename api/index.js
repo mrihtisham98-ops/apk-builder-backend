@@ -245,7 +245,7 @@ app.post('/api/payments/create', async (req,res)=>{
         let plan=null;
         if (/^remove_ads_(1month|2month|4month)$/.test(requestedPlanId)) {
             const adsPlansResponse=await axios.get(PLAN_WORKER_URL+'/remove-ads/plans',{timeout:10000});
-            plan=(adsPlansResponse.data?.plans||[]).find(p=>p.id===requestedPlanId&&p.enabled&&Number(p.priceUSD)>0);
+            plan=(adsPlansResponse.data?.plans||[]).find(p=>p.id===requestedPlanId&&p.enabled!==false&&Number(p.priceUSD)>0);
         } else {
             const plansResponse=await axios.get(PLAN_WORKER_URL+'/plans',{timeout:10000});
             plan=(plansResponse.data?.plans||[]).find(p=>p.id===requestedPlanId&&p.enabled&&Number(p.priceUSD)>0);
