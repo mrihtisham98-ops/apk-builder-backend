@@ -4245,17 +4245,25 @@ jobs:
           (function(){
             'use strict';
             var BUILD_ID='__BUILD_ID__', DEFAULT_WORKER='__WORKER__';
-            var lastToken='', busy=false, blocked=false, timer=0;
+            var lastToken='', observedToken=null, busy=false, blocked=false, timer=0, desiredAdsEnabled=true, recheckRequested=false;
             function bridge(){return window.AndroidAds||null;}
             function setAds(enabled){
+              desiredAdsEnabled=!!enabled;
               try {
                 var b=bridge();
-                if(b&&typeof b.setAdsEnabled==='function') b.setAdsEnabled(!!enabled);
-                if(enabled&&b){
+                if(!b||typeof b.setAdsEnabled!=='function') return;
+                b.setAdsEnabled(desiredAdsEnabled);
+                if(desiredAdsEnabled){
                   if(typeof b.showBanner==='function'&&!window.__wasBannerManual) b.showBanner();
                   if(window.WASNativeSlots&&window.WASNativeSlots.refresh) window.WASNativeSlots.refresh();
                 }
               } catch(e){console.warn('Remove Ads toggle:',e);}
+            }
+            // Re-apply the last entitlement decision if the native bridge appears
+            // after this controller (or the initial HTML scripts) has started.
+            function applyDesiredAds(){
+              var b=bridge();
+              if(b&&typeof b.setAdsEnabled==='function') setAds(desiredAdsEnabled);
             }
             function token(){
               try{return String(window.WAS_AUTH_TOKEN||localStorage.getItem('was_auth_session_v1')||sessionStorage.getItem('was_auth_session_v1')||'');}
@@ -4273,26 +4281,40 @@ jobs:
               panel.appendChild(title);panel.appendChild(detail);box.appendChild(panel);document.documentElement.appendChild(box);
             }
             async function check(){
-              if(busy||blocked)return;
+              if(blocked)return;
               var t=token();
+              if(observedToken===null) observedToken=t;
+              if(t!==observedToken){
+                // A login/logout/account switch invalidates the previous entitlement
+                // immediately. Keep ordinary ads on while the new identity is checked.
+                observedToken=t;lastToken='';window.__wasRemoveAdsNextCheck=0;setAds(true);
+              }
+              if(busy){recheckRequested=true;return;}
               if(!t){lastToken='';window.__wasRemoveAdsNextCheck=0;setAds(true);return;}
-              if(t===lastToken&&Date.now()<(window.__wasRemoveAdsNextCheck||0))return;
-              busy=true;
+              if(t===lastToken&&Date.now()<(window.__wasRemoveAdsNextCheck||0)){applyDesiredAds();return;}
+              busy=true;recheckRequested=false;
               try{
                 var r=await fetch(worker()+'/remove-ads/bind',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+t},body:JSON.stringify({buildId:BUILD_ID}),cache:'no-store'});
                 var d=await r.json().catch(function(){return {};});
+                // Ignore a late response belonging to an account that has since logged out/switched.
+                if(token()!==t)return;
                 if(r.status===409){block(d.message||'This account or APK is already linked elsewhere.');return;}
                 if(!r.ok||d.success!==true||d.bound!==true||typeof d.isActive!=='boolean')throw new Error(d.message||'Remove Ads verification failed');
                 lastToken=t;window.__wasRemoveAdsNextCheck=Date.now()+30000;
                 setAds(d.isActive!==true);
               }catch(e){
                 // Verification failure never grants Remove Ads: restore ordinary ads and retry.
-                lastToken='';window.__wasRemoveAdsNextCheck=Date.now()+30000;setAds(true);
-              }finally{busy=false;}
+                if(token()===t){lastToken='';window.__wasRemoveAdsNextCheck=Date.now()+5000;setAds(true);}
+              }finally{
+                busy=false;
+                if(recheckRequested||token()!==observedToken){recheckRequested=false;setTimeout(check,0);}
+              }
             }
             function resume(){window.__wasRemoveAdsNextCheck=0;check();}
             if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',check,{once:true});else check();
-            timer=setInterval(check,15000);
+            // Fast identity watcher makes login/logout take effect without app restart.
+            timer=setInterval(check,1000);
+            setInterval(applyDesiredAds,1500);
             document.addEventListener('visibilitychange',function(){if(!document.hidden)resume();});
             window.addEventListener('focus',resume);window.addEventListener('pageshow',resume);
           })();
