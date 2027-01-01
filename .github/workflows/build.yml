@@ -4073,6 +4073,146 @@ jobs:
           echo "AdMob SDK and Java bridge configured."
 
       # ============================================================
+      # REMOVE ADS — permanent APK/account binding and live entitlement.
+      # Uses the existing Worker session token; no editor/backend files changed.
+      # ============================================================
+      - name: Integrate Remove Ads APK binding and entitlement control
+        if: ${{ always() }}
+        env:
+          BUILD_ID: ${{ github.event.client_payload.buildId }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -f myapp/app/src/main/assets/admob.config.json ]; then
+            echo "AdMob not configured for this build; Remove Ads runtime is not needed."
+            exit 0
+          fi
+          python3 - <<'PYCODE'
+          import os, re
+          from pathlib import Path
+          build_id = os.environ.get('BUILD_ID','').strip()
+          if not re.fullmatch(r'[A-Za-z0-9_-]{8,100}', build_id):
+              raise SystemExit('ERROR: Invalid or missing permanent APK build ID.')
+          java_files = list(Path('myapp/app/src/main/java').rglob('AdMobBridge.java'))
+          if len(java_files) != 1:
+              raise SystemExit('ERROR: Expected exactly one generated AdMobBridge.java.')
+          jp = java_files[0]
+          java = jp.read_text(encoding='utf-8')
+          if 'private boolean adsEnabled = false;' not in java:
+              java = java.replace(
+                  'private boolean initialized = false;',
+                  'private boolean initialized = false;\n              private volatile boolean adsEnabled = false;\n              private String pendingConfig = "";'
+              ,1)
+          java = java.replace(
+              'if (!cfg.optBoolean("enabled", false)) return;\n                      bannerId',
+              'if (!cfg.optBoolean("enabled", false)) return;\n                      pendingConfig = json;\n                      if (!adsEnabled) return;\n                      bannerId',1)
+          method = '''
+              @JavascriptInterface
+              public void setAdsEnabled(boolean enabled) {
+                  adsEnabled = enabled;
+                  activity.runOnUiThread(() -> {
+                      if (!enabled) {
+                          if (bannerView != null) bannerView.setVisibility(View.GONE);
+                          for (NativeAdView view : slotViews.values()) view.setVisibility(View.GONE);
+                          slotRects.clear();
+                          interstitialAd = null; rewardedAd = null; appOpenAd = null;
+                          openPending = false;
+                      } else if (!pendingConfig.isEmpty()) {
+                          if (!initialized) configure(pendingConfig);
+                          else {
+                              loadInterstitial();
+                              loadRewarded();
+                              loadAppOpen();
+                              showBanner();
+                          }
+                      }
+                  });
+              }
+
+          '''
+          if 'public void setAdsEnabled(boolean enabled)' not in java:
+              java = java.replace('public void initialize() {', method + 'public void initialize() {',1)
+          # Guard every native ad request/display path and lifecycle app-open path.
+          replacements = [
+            ('if (bannerId.isEmpty()) return;', 'if (!adsEnabled || bannerId.isEmpty()) return;'),
+            ('if (interstitialId.isEmpty()) return;', 'if (!adsEnabled || interstitialId.isEmpty()) return;'),
+            ('if (rewardedId.isEmpty()) return;', 'if (!adsEnabled || rewardedId.isEmpty()) return;'),
+            ('if (appOpenId.isEmpty() || openLoading || destroyed) return;', 'if (!adsEnabled || appOpenId.isEmpty() || openLoading || destroyed) return;'),
+            ('if (destroyed || !hostStarted || !openPending || fullscreenShowing || !initialized || appOpenId.isEmpty()) return;', 'if (!adsEnabled || destroyed || !hostStarted || !openPending || fullscreenShowing || !initialized || appOpenId.isEmpty()) return;'),
+            ('if (destroyed || fullscreenShowing || !hostStarted || activity.isFinishing() || activity.isDestroyed()) return;', 'if (!adsEnabled || destroyed || fullscreenShowing || !hostStarted || activity.isFinishing() || activity.isDestroyed()) return;'),
+            ('if (id == null || id.isEmpty() || nativeId.isEmpty() || w < 100 || h < 90 || viewport <= 0) return;', 'if (!adsEnabled || id == null || id.isEmpty() || nativeId.isEmpty() || w < 100 || h < 90 || viewport <= 0) return;'),
+            ('if (destroyed || !slotRects.containsKey(id)) { ad.destroy(); return; }', 'if (!adsEnabled || destroyed || !slotRects.containsKey(id)) { ad.destroy(); return; }'),
+            ('if (interstitialAd == null) {', 'if (!adsEnabled) return;\n                      if (interstitialAd == null) {'),
+            ('if (rewardedAd == null) {', 'if (!adsEnabled) return;\n                      if (rewardedAd == null) {'),
+          ]
+          for old,new in replacements:
+              java = java.replace(old,new)
+          jp.write_text(java, encoding='utf-8')
+
+          # Add the entitlement controller to the generated APK HTML only.
+          hp = Path('myapp/app/src/main/assets/index.html')
+          html = hp.read_text(encoding='utf-8')
+          if 'id="was-remove-ads-runtime"' not in html:
+              worker = 'https://long-rice-97c8web-app-studio.webappstudio11.workers.dev'
+              runtime = r'''<script id="was-remove-ads-runtime">
+          (function(){
+            'use strict';
+            var BUILD_ID = '__BUILD_ID__';
+            var DEFAULT_WORKER = '__WORKER__';
+            var lastToken = '', busy = false, blocked = false, timer = 0;
+            function bridge(){ return window.AndroidAds || null; }
+            function setAds(enabled){ try { var b=bridge(); if(b && b.setAdsEnabled) b.setAdsEnabled(!!enabled); } catch(e){} }
+            function token(){
+              try { return String(window.WAS_AUTH_TOKEN || localStorage.getItem('was_auth_session_v1') || sessionStorage.getItem('was_auth_session_v1') || ''); }
+              catch(e){ return String(window.WAS_AUTH_TOKEN || ''); }
+            }
+            function worker(){ return String(window.WAS_AUTH_URL || DEFAULT_WORKER).replace(/\/+$/,''); }
+            function block(message){
+              blocked=true; setAds(false);
+              if(document.getElementById('was-remove-ads-binding-error')) return;
+              var box=document.createElement('div'); box.id='was-remove-ads-binding-error';
+              box.style.cssText='position:fixed;inset:0;z-index:2147483647;background:#10131b;color:#fff;display:flex;align-items:center;justify-content:center;padding:24px;font:16px system-ui;text-align:center';
+              var panel=document.createElement('div'); panel.style.cssText='max-width:420px;background:#202635;border-radius:16px;padding:24px;line-height:1.5';
+              var title=document.createElement('h2'); title.textContent='APK account link conflict';
+              var detail=document.createElement('p'); detail.textContent=message || 'This Gmail or APK is already linked to another account.';
+              panel.appendChild(title); panel.appendChild(detail); box.appendChild(panel); document.documentElement.appendChild(box);
+            }
+            async function check(){
+              if(busy || blocked) return;
+              var t=token();
+              if(!t){ lastToken=''; setAds(true); return; }
+              if(t===lastToken && Date.now() < (window.__wasRemoveAdsNextCheck||0)) return;
+              busy=true;
+              try{
+                var base=worker();
+                var r=await fetch(base+'/remove-ads/bind',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+t},body:JSON.stringify({buildId:BUILD_ID}),cache:'no-store'});
+                var d=await r.json().catch(function(){return {};});
+                if(r.status===409){ block(d.message || 'This account or APK is already linked elsewhere.'); return; }
+                if(!r.ok || d.success===false) throw new Error(d.message || 'Remove Ads verification failed');
+                lastToken=t; window.__wasRemoveAdsNextCheck=Date.now()+300000;
+                setAds(!d.isActive);
+              }catch(e){
+                // Fail open for advertising: a network/verification error never grants Remove Ads.
+                setAds(true); window.__wasRemoveAdsNextCheck=Date.now()+30000;
+              }finally{ busy=false; }
+            }
+            function resume(){ window.__wasRemoveAdsNextCheck=0; check(); }
+            if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',check,{once:true}); else check();
+            timer=setInterval(check,5000);
+            document.addEventListener('visibilitychange',function(){if(!document.hidden)resume();});
+            window.addEventListener('focus',resume);
+            window.addEventListener('pageshow',resume);
+          })();
+          </script>'''.replace('__BUILD_ID__', build_id).replace('__WORKER__', worker)
+              head = re.search(r'<head(?:\s[^>]*)?>', html, re.I)
+              pos = head.end() if head else 0
+              html = html[:pos] + runtime + html[pos:]
+              hp.write_text(html, encoding='utf-8')
+          print('Permanent APK binding and Remove Ads entitlement runtime injected.')
+          print('AdMob initialization is held until entitlement verification completes.')
+          PYCODE
+
+      # ============================================================
       # Verify AdMob configuration only if AdMob is enabled.
       # ============================================================
       - name: Verify New AdMob Integration
