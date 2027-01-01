@@ -4095,10 +4095,14 @@ jobs:
           if not re.fullmatch(r'[A-Za-z0-9_-]{8,100}', build_id):
               raise SystemExit('ERROR: Invalid or missing permanent APK build ID.')
 
-          java_files = list(Path('myapp/app/src/main/java').rglob('AdMobBridge.java'))
-          if len(java_files) != 1:
-              raise SystemExit('ERROR: Expected exactly one generated AdMobBridge.java.')
-          jp = java_files[0]
+          java_root = Path('myapp/app/src/main/java')
+          java_files = sorted(java_root.rglob('AdMobBridge.java')) if java_root.exists() else []
+          if not java_files:
+              raise SystemExit('ERROR: AdMobBridge.java was not generated. Check the AdMob setup step and package name.')
+          # The generator writes the bridge in the configured application package.
+          # If stale copies exist from an earlier build stage, keep the newest generated file.
+          jp = max(java_files, key=lambda p: p.stat().st_mtime_ns)
+          print('Using generated AdMob bridge:', jp)
           java = jp.read_text(encoding='utf-8')
 
           # Add entitlement state once. Do not depend on exact indentation or blank lines.
@@ -4186,9 +4190,11 @@ jobs:
 
               '''
           if 'public void setAdsEnabled(boolean enabled)' not in java:
-              marker = re.search(r'(?m)^\s*@JavascriptInterface\s*\n\s*public\s+void\s+initialize\s*\(', java)
+              marker = re.search(r'@JavascriptInterface\s*public\s+void\s+initialize\s*\(', java)
               if not marker:
-                  raise SystemExit('ERROR: initialize() insertion point not found.')
+                  marker = re.search(r'public\s+void\s+initialize\s*\(', java)
+              if not marker:
+                  raise SystemExit('ERROR: AdMobBridge initialize() method was not found; generated Java source may be incompatible.')
               java = java[:marker.start()] + set_enabled_method + java[marker.start():]
 
           # Gate every ad load/show entry point and late callback. The checks also
@@ -4270,15 +4276,22 @@ jobs:
               catch(e){return String(window.WAS_AUTH_TOKEN||'');}
             }
             function worker(){return String(window.WAS_AUTH_URL||DEFAULT_WORKER).replace(/\/+$/,'');}
-            function block(message){
+            function block(message, linkedEmail){
               blocked=true;setAds(false);
               if(document.getElementById('was-remove-ads-binding-error'))return;
               var box=document.createElement('div');box.id='was-remove-ads-binding-error';
-              box.style.cssText='position:fixed;inset:0;z-index:2147483647;background:#10131b;color:#fff;display:flex;align-items:center;justify-content:center;padding:24px;font:16px system-ui;text-align:center';
-              var panel=document.createElement('div');panel.style.cssText='max-width:420px;background:#202635;border-radius:16px;padding:24px;line-height:1.5';
-              var title=document.createElement('h2');title.textContent='APK account link conflict';
-              var detail=document.createElement('p');detail.textContent=message||'This account or APK is already linked elsewhere.';
-              panel.appendChild(title);panel.appendChild(detail);box.appendChild(panel);document.documentElement.appendChild(box);
+              box.style.cssText='position:fixed;inset:0;z-index:2147483647;background:linear-gradient(145deg,#090d18,#17243a);color:#fff;display:flex;align-items:center;justify-content:center;padding:22px;font:15px system-ui;text-align:center;overflow:auto';
+              var panel=document.createElement('div');panel.style.cssText='width:min(100%,440px);background:#202b40;border:1px solid #40516d;border-radius:22px;padding:26px 22px;line-height:1.55;box-shadow:0 20px 70px #0008';
+              var icon=document.createElement('div');icon.textContent='🔒';icon.style.cssText='font-size:42px;margin-bottom:10px';
+              var title=document.createElement('h2');title.textContent='APK Already Linked / APK پہلے سے لنک ہے';title.style.cssText='font-size:21px;margin:0 0 12px';
+              var en=document.createElement('p');en.textContent='This APK is permanently linked to another Web App Studio account. You cannot use a different Gmail on this APK.';en.style.cssText='margin:10px 0;color:#e5eaf3';
+              var ur=document.createElement('p');ur.textContent='یہ APK پہلے سے کسی دوسرے Web App Studio اکاؤنٹ کے ساتھ مستقل طور پر لنک ہے۔ آپ اس APK میں دوسرا Gmail استعمال نہیں کر سکتے۔';ur.style.cssText='margin:10px 0;color:#e5eaf3';
+              var label=document.createElement('div');label.textContent='Linked Gmail / لنک شدہ Gmail';label.style.cssText='font-size:12px;color:#aebbd0;margin-top:18px';
+              var email=document.createElement('div');email.textContent=linkedEmail||'Email could not be returned by the server';email.style.cssText='margin:6px 0 18px;padding:11px;background:#111a2a;border-radius:10px;overflow-wrap:anywhere;font-weight:700;color:#fff';
+              var detail=document.createElement('p');detail.textContent=message||'';detail.style.cssText='font-size:12px;color:#b9c6d9;margin:0 0 18px';
+              var logout=document.createElement('button');logout.type='button';logout.textContent='Logout / لاگ آؤٹ';logout.style.cssText='width:100%;border:0;border-radius:12px;padding:13px 16px;background:#3b82f6;color:white;font-weight:700;font-size:15px';
+              logout.onclick=async function(){logout.disabled=true;logout.textContent='Logging out…';var t=token();try{await fetch(worker()+'/logout',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+t},body:'{}',cache:'no-store'});}catch(e){}try{localStorage.removeItem('was_auth_session_v1');sessionStorage.removeItem('was_auth_session_v1');localStorage.removeItem('was_auth_user_v1');sessionStorage.removeItem('was_auth_user_v1');}catch(e){}window.WAS_AUTH_TOKEN='';location.reload();};
+              panel.appendChild(icon);panel.appendChild(title);panel.appendChild(en);panel.appendChild(ur);panel.appendChild(label);panel.appendChild(email);if(message){panel.appendChild(detail);}panel.appendChild(logout);box.appendChild(panel);document.documentElement.appendChild(box);
             }
             async function check(){
               if(blocked)return;
@@ -4298,7 +4311,7 @@ jobs:
                 var d=await r.json().catch(function(){return {};});
                 // Ignore a late response belonging to an account that has since logged out/switched.
                 if(token()!==t)return;
-                if(r.status===409){block(d.message||'This account or APK is already linked elsewhere.');return;}
+                if(r.status===409){block(d.message||'This account or APK is already linked elsewhere.',d.linkedEmail||'');return;}
                 if(!r.ok||d.success!==true||d.bound!==true||typeof d.isActive!=='boolean')throw new Error(d.message||'Remove Ads verification failed');
                 lastToken=t;window.__wasRemoveAdsNextCheck=Date.now()+30000;
                 setAds(d.isActive!==true);
