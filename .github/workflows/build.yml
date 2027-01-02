@@ -903,6 +903,23 @@ jobs:
               private static final boolean WAS_CAMERA_ENABLED = {str("camera" in detected_features).lower()};
               private static final boolean WAS_MICROPHONE_ENABLED = {str("microphone" in detected_features).lower()};
 
+              // Editor-only bridge. Android scoped ID is stable across reinstall
+              // with the same device, user and signing key; not an authentication secret.
+              public class EditorIdentityBridge {{
+                  @JavascriptInterface
+                  public String getId() {{
+                      if (!"com.studio.webappediter".equals(getPackageName())) return "";
+                      try {{
+                          String id = android.provider.Settings.Secure.getString(getContentResolver(), android.provider.Settings.Secure.ANDROID_ID);
+                          if (id == null || id.isEmpty()) return "";
+                          byte[] hash = java.security.MessageDigest.getInstance("SHA-256").digest(("was-editor-v1:" + id).getBytes("UTF-8"));
+                          StringBuilder out = new StringBuilder();
+                          for (int i = 0; i < 16; i++) out.append(String.format(java.util.Locale.US, "%02x", hash[i] & 255));
+                          return out.toString();
+                      }} catch (Exception e) {{ return ""; }}
+                  }}
+              }}
+
               public class NativeSplashBridge {{
                   @JavascriptInterface
                   public void ready() {{
@@ -932,6 +949,9 @@ jobs:
                   webView.setLayerType(android.view.View.LAYER_TYPE_NONE, null);
                   webView.setBackgroundColor(Color.rgb(5, 3, 2));
                   webView.addJavascriptInterface(new NativeSplashBridge(), "AndroidSplash");
+                  if ("com.studio.webappediter".equals(getPackageName())) {{
+                      webView.addJavascriptInterface(new EditorIdentityBridge(), "WASEditorIdentity");
+                  }}
 
                   WebSettings settings = webView.getSettings();
                   settings.setJavaScriptEnabled(true);
