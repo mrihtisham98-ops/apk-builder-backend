@@ -972,7 +972,15 @@ jobs:
 
                   }});
 
-                  setContentView(webView);
+                  if ("com.studio.webappediter".equals(getPackageName())) {{
+                      android.widget.FrameLayout editorRoot = new android.widget.FrameLayout(this);
+                      editorRoot.addView(webView, new android.widget.FrameLayout.LayoutParams(
+                          android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                          android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+                      setContentView(editorRoot);
+                  }} else {{
+                      setContentView(webView);
+                  }}
 
                   webView.setWebChromeClient(new WebChromeClient() {{
                       @Override
@@ -3696,6 +3704,8 @@ jobs:
                           case "bottom": break;
                           default: break;
                       }
+                      // Editor banner always occupies a bottom strip, never a floating overlay.
+                      if (isEditorApp()) gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
                       if (bannerView != null) {
                           ViewGroup.LayoutParams existing = bannerView.getLayoutParams();
                           if (existing instanceof FrameLayout.LayoutParams) {
@@ -3703,7 +3713,7 @@ jobs:
                               lp.gravity = gravity;
                               bannerView.setLayoutParams(lp);
                           }
-                          bannerView.setVisibility(View.VISIBLE);
+                          bannerView.setVisibility(!isEditorApp() || editorBannerLoaded ? View.VISIBLE : View.GONE);
                           reserveEditorBanner(editorBannerLoaded, gravity);
                           return;
                       }
@@ -3713,7 +3723,14 @@ jobs:
                       FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
                           ViewGroup.LayoutParams.WRAP_CONTENT,
                           ViewGroup.LayoutParams.WRAP_CONTENT, gravity);
-                      activity.addContentView(bannerView, params);
+                      if (isEditorApp() && webView.getParent() instanceof FrameLayout) {
+                          // Put the banner in the same measured container as the WebView.
+                          // It starts hidden: no overlay or reserved space until loaded.
+                          bannerView.setVisibility(View.GONE);
+                          ((FrameLayout) webView.getParent()).addView(bannerView, params);
+                      } else {
+                          activity.addContentView(bannerView, params);
+                      }
                       if (isEditorApp()) {
                           final int bannerGravity = gravity;
                           final AdView current = bannerView;
@@ -3721,7 +3738,8 @@ jobs:
                               @Override public void onAdLoaded() {
                                   if (bannerView != current) return;
                                   editorBannerLoaded = true;
-                                  if (current.getVisibility() == View.VISIBLE) {
+                                  if (adsEnabled && !destroyed) {
+                                      current.setVisibility(View.VISIBLE);
                                       ViewGroup.LayoutParams currentParams = current.getLayoutParams();
                                       int currentGravity = currentParams instanceof FrameLayout.LayoutParams
                                           ? ((FrameLayout.LayoutParams) currentParams).gravity : bannerGravity;
@@ -3731,6 +3749,7 @@ jobs:
                               @Override public void onAdFailedToLoad(LoadAdError error) {
                                   if (bannerView != current) return;
                                   editorBannerLoaded = false;
+                                  current.setVisibility(View.GONE);
                                   reserveEditorBanner(false, bannerGravity);
                               }
                           });
