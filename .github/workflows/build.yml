@@ -251,17 +251,11 @@ jobs:
           assets = root / "app/src/main/assets"
           java_dir = root / "app/src/main/java" / Path(*package_name.split("."))
 
-          # Reject a mistakenly packaged Studio editor instead of shipping it as the app.
-          import re
+          # Web App Studio may intentionally build itself. The same project
+          # validation and asset copying apply to editor and ordinary apps.
           entry = project / "index.html"
           if not entry.is_file():
               raise SystemExit("ERROR: Project index.html is missing.")
-          entry_html = entry.read_text(encoding="utf-8", errors="replace")
-          if (re.search(r'id=["\']codeEditor["\']', entry_html, re.I)
-              and re.search(r'id=["\']fileTreeContainer["\']', entry_html, re.I)
-              and re.search(r'let\s+virtualFileSystem\s*=', entry_html)
-              and 'web app studio' in entry_html.lower()):
-              raise SystemExit("ERROR: Project index.html contains the Studio editor, not the app. Restore the app HTML and rebuild.")
 
           # Start with a clean APK assets directory, then copy the COMPLETE
           # uploaded project tree. This is required for separate-file projects
@@ -4081,7 +4075,7 @@ jobs:
       # Uses the existing authenticated Worker session and permanent Build ID.
       # ============================================================
       - name: Integrate Remove Ads APK binding and entitlement control
-        if: ${{ always() }}
+        if: ${{ success() }}
         env:
           BUILD_ID: ${{ github.event.client_payload.buildId }}
         shell: bash
@@ -4089,6 +4083,10 @@ jobs:
           set -euo pipefail
           if [ ! -f myapp/app/src/main/assets/admob.config.json ]; then
             echo "AdMob is not configured for this build; skipping Remove Ads integration."
+            exit 0
+          fi
+          if ! python3 -c "import json; raise SystemExit(0 if json.load(open('myapp/app/src/main/assets/admob.config.json')).get('enabled', False) is True else 1)"; then
+            echo "AdMob disabled; skipping Remove Ads ad-control integration."
             exit 0
           fi
           python3 - <<'PYCODE'
