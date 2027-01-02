@@ -3976,6 +3976,10 @@ jobs:
           }
           if config.get("testMode", True):
               config.update(ids)
+          # Native bridge uses this resolved, build-time configuration, not
+          # the editor project's own (possibly empty) AdMob settings.
+          (config_path.parent / "was-admob-runtime.json").write_text(
+              json.dumps(config, ensure_ascii=False), encoding="utf-8")
           # Never inject into the user's source files in the editor; APK assets only.
           payload = json.dumps(config, ensure_ascii=True).replace("<", "\\u003c")
           helper = r"""<script id="was-admob-runtime">
@@ -4120,8 +4124,19 @@ jobs:
           )
           configure_method = r'''@JavascriptInterface
               public void configure(String json) {
-                  if (json == null || json.trim().isEmpty()) return;
-                  pendingConfig = json;
+                  // The generated APK owns its build-time AdMob IDs. A web
+                  // editor running inside this APK may configure its own
+                  // project with empty/different IDs; never replace the host IDs.
+                  try (java.io.InputStream in = activity.getAssets().open("was-admob-runtime.json")) {
+                      java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+                      byte[] buf = new byte[4096];
+                      int n;
+                      while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+                      pendingConfig = out.toString("UTF-8");
+                  } catch (Exception e) {
+                      android.util.Log.e("AdMobBridge", "Packaged AdMob config unavailable", e);
+                      return;
+                  }
                   if (!adsEnabled || destroyed) return;
                   activity.runOnUiThread(() -> {
                       if (!adsEnabled || destroyed) return;
@@ -4182,7 +4197,9 @@ jobs:
                           openPending = false;
                           return;
                       }
-                      if (!pendingConfig.isEmpty()) configure(pendingConfig);
+                      // Restore the APK's packaged IDs after login or
+                      // entitlement changes, even if the editor has no IDs.
+                      configure("");
                       webView.post(() -> webView.evaluateJavascript(
                           "if(window.WASNativeSlots&&window.WASNativeSlots.refresh)window.WASNativeSlots.refresh();", null));
                   });
