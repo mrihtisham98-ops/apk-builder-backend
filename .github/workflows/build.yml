@@ -3561,6 +3561,23 @@ jobs:
               private String appOpenId = "";
 
               private AdView bannerView;
+              private boolean editorBannerLoaded = false;
+              private boolean isEditorApp() {
+                  return "com.studio.webappediter".equals(activity.getPackageName());
+              }
+              // The native banner is a sibling overlay. Resize the WebView instead
+              // of covering its controls; only reserve space for a loaded ad.
+              private void reserveEditorBanner(boolean reserve, int gravity) {
+                  if (!isEditorApp()) return;
+                  ViewGroup.LayoutParams raw = webView.getLayoutParams();
+                  if (!(raw instanceof FrameLayout.LayoutParams)) return;
+                  FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) raw;
+                  int h = reserve ? Math.round(50 * activity.getResources().getDisplayMetrics().density) : 0;
+                  boolean top = (gravity & Gravity.VERTICAL_GRAVITY_MASK) == Gravity.TOP;
+                  lp.topMargin = top ? h : 0;
+                  lp.bottomMargin = top ? 0 : h;
+                  webView.setLayoutParams(lp);
+              }
               private InterstitialAd interstitialAd;
               private RewardedAd rewardedAd;
               private NativeAd nativeAd;
@@ -3687,6 +3704,7 @@ jobs:
                               bannerView.setLayoutParams(lp);
                           }
                           bannerView.setVisibility(View.VISIBLE);
+                          reserveEditorBanner(editorBannerLoaded, gravity);
                           return;
                       }
                       bannerView = new AdView(activity);
@@ -3696,6 +3714,27 @@ jobs:
                           ViewGroup.LayoutParams.WRAP_CONTENT,
                           ViewGroup.LayoutParams.WRAP_CONTENT, gravity);
                       activity.addContentView(bannerView, params);
+                      if (isEditorApp()) {
+                          final int bannerGravity = gravity;
+                          final AdView current = bannerView;
+                          current.setAdListener(new AdListener() {
+                              @Override public void onAdLoaded() {
+                                  if (bannerView != current) return;
+                                  editorBannerLoaded = true;
+                                  if (current.getVisibility() == View.VISIBLE) {
+                                      ViewGroup.LayoutParams currentParams = current.getLayoutParams();
+                                      int currentGravity = currentParams instanceof FrameLayout.LayoutParams
+                                          ? ((FrameLayout.LayoutParams) currentParams).gravity : bannerGravity;
+                                      reserveEditorBanner(true, currentGravity);
+                                  }
+                              }
+                              @Override public void onAdFailedToLoad(LoadAdError error) {
+                                  if (bannerView != current) return;
+                                  editorBannerLoaded = false;
+                                  reserveEditorBanner(false, bannerGravity);
+                              }
+                          });
+                      }
                       bannerView.loadAd(new AdRequest.Builder().build());
                   });
               }
@@ -3705,6 +3744,7 @@ jobs:
                   activity.runOnUiThread(() -> {
                       if (bannerView != null) {
                           bannerView.setVisibility(View.GONE);
+                          reserveEditorBanner(false, Gravity.BOTTOM);
                       }
                   });
               }
@@ -4207,6 +4247,8 @@ jobs:
                                   ((ViewGroup) bannerView.getParent()).removeView(bannerView);
                               }
                               bannerView = null;
+                              editorBannerLoaded = false;
+                              reserveEditorBanner(false, Gravity.BOTTOM);
                           }
                           for (NativeAdView view : slotViews.values()) view.setVisibility(View.GONE);
                           interstitialAd = null;
